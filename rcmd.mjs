@@ -89,7 +89,12 @@ function promptHidden(question) {
           resolve(buf.slice(0, nl).trim());
         }
       };
+      const onEnd = () => {
+        stdin.removeListener('data', onData);
+        resolve(buf.trim());
+      };
       stdin.on('data', onData);
+      stdin.once('end', onEnd);
       return;
     }
     stdin.setRawMode(true);
@@ -558,7 +563,7 @@ async function main() {
     return;
   }
   if (opts.mode === 'login') {
-    await runLogin(cfg, opts, opts.rest[0] || '');
+    await runLogin(cfg, opts, opts.rest[0] || process.env.RCMD_TOKEN || '');
     return;
   }
   if (opts.rest.length === 0) {
