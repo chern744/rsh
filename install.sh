@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Install the rcmd client on Termux.
+# Install the rsh client on Termux.
 #
-#   pkg install nodejs-lts
+#   pkg install nodejs-lts git
 #   git clone https://github.com/chern744/rsh ~/rsh
 #   bash ~/rsh/install.sh
 #
-# rcmd is installed as a small wrapper in $PREFIX/bin that runs
-# node <clone>/rcmd.mjs, so `git pull` updates the installed command.
+# rsh is installed as a small wrapper in $PREFIX/bin that runs
+# node <clone>/rsh.mjs, so `git pull` updates the installed command.
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -25,20 +25,20 @@ if ! node -e 'process.exit(typeof WebSocket === "undefined" ? 1 : 0)' 2>/dev/nul
 fi
 
 mkdir -p "$PREFIX/bin"
-chmod +x "$DIR/rcmd.mjs" 2>/dev/null || true
+chmod +x "$DIR/rsh.mjs" 2>/dev/null || true
 
-cat > "$PREFIX/bin/rcmd" <<EOF
+cat > "$PREFIX/bin/rsh" <<EOF
 #!/usr/bin/env bash
-exec node "$DIR/rcmd.mjs" "\$@"
+exec node "$DIR/rsh.mjs" "\$@"
 EOF
-chmod +x "$PREFIX/bin/rcmd"
+chmod +x "$PREFIX/bin/rsh"
 
-echo "Installed: $PREFIX/bin/rcmd"
-echo "           -> node $DIR/rcmd.mjs"
+echo "Installed: $PREFIX/bin/rsh"
+echo "           -> node $DIR/rsh.mjs"
 echo
-echo "Because the wrapper points into the clone, 'git pull' updates rcmd."
+echo "Because the wrapper points into the clone, 'git pull' updates rsh."
 echo
 echo "Next:"
-echo "  rcmd --login      # paste the security token from the laptop"
-echo "  rcmd              # interactive PowerShell on the laptop"
-echo "  rcmd ls           # one-shot command"
+echo "  rsh --login      # paste the security token from the laptop"
+echo "  rsh              # interactive PowerShell on the laptop"
+echo "  rsh ls           # one-shot command"
