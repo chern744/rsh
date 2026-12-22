@@ -15,8 +15,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
+import { VirtualScreen } from './vt.mjs';
 
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 const PROTOCOL = 3;
 const DEFAULT_URL = process.env.RSH_URL || 'wss://rsh.proksycloud.stream';
 const DEFAULT_SESSION = 'main';
@@ -44,6 +45,8 @@ Options:
       --login [token]    prompt for the security token and store it (validated)
       --logout           delete the stored security token
       --no-alt-screen    draw in the normal screen instead of the alternate screen
+      --scrollback <n>   how many lines to keep for scrolling (default 2000)
+      --no-scroll        do not keep scrollback; Ctrl+Up/Down go to the laptop
       --no-reconnect     exit instead of re-attaching when the link drops
   -V, --version          client and server version
   -h, --help             this text
@@ -56,6 +59,15 @@ Interactive keys:
   Ctrl+C   interrupts the command running on the laptop
   Ctrl+]   detach - the shell keeps running on the laptop; 'rsh' re-attaches
   exit     ends the shell on the laptop
+
+Scrolling (the console is on the alternate screen, so the phone's own
+scrollback is not used - rsh keeps its own):
+  Ctrl+Up / Ctrl+Down        scroll one line (Ctrl+Up starts scrolling)
+  Ctrl+PgUp / Ctrl+PgDn      scroll one page
+  while scrolled:  k/j or arrows - line   b/space or PgUp/PgDn - page
+                   g/G or Home/End - top/bottom   q / Esc / Ctrl+C - back to live
+  the prompt band at the bottom shows where you are; new output keeps
+  arriving on the laptop and is marked [new output below]
 
 The security token is asked for at start. Press Enter to reuse the stored one.
 `;
@@ -143,9 +155,17 @@ function promptHidden(question) {
  * (arrows, Tab, PgUp, F-keys) pass through.
  */
 class TerminalInputFilter {
-  constructor(onData, onDetach) {
+  /**
+   * @param {(buf: Buffer) => void} onData     bytes to send to the laptop
+   * @param {() => void} onDetach              Ctrl+]
+   * @param {(seq: string) => boolean} [onSpecial]  escape sequence handled locally
+   * @param {(text: string) => boolean} [onText]    plain text handled locally
+   */
+  constructor(onData, onDetach, onSpecial = null, onText = null) {
     this.onData = onData;
     this.onDetach = onDetach;
+    this.onSpecial = onSpecial;
+    this.onText = onText;
     this.buf = Buffer.alloc(0);
     this.timer = null;
   }
@@ -171,6 +191,7 @@ class TerminalInputFilter {
         const plain = this.buf.subarray(0, end);
         this.buf = this.buf.subarray(end);
         if (plain.includes(0x1d)) { detached = true; break; }   // Ctrl+]
+        if (this.onText && this.onText(plain.toString('utf8'))) continue;   // scroll mode
         out.push(plain);
         continue;
       }
@@ -228,7 +249,9 @@ class TerminalInputFilter {
       }
 
       this.buf = this.buf.subarray(seq.length);
-      if (!drop) out.push(seq);
+      if (drop) continue;
+      if (this.onSpecial && this.onSpecial(seq.toString('latin1'))) continue;   // scroll keys
+      out.push(seq);
     }
 
     for (const part of out) if (part.length) this.onData(part);
@@ -422,6 +445,10 @@ async function runInteractive(cfg, opts) {
   process.on('SIGTERM', () => quit(0));
   process.on('SIGHUP', () => quit(0));
 
+  const sendToRemote = (buf) => {
+    if (bridge) bridge.sendBinary(new Uint8Array(buf));
+  };
+
   const sendResize = () => {
     if (bridge) {
       bridge.sendJson({
@@ -433,9 +460,115 @@ async function runInteractive(cfg, opts) {
   };
 
   let stdinReady = false;
+
+  // ---- scrollback ---------------------------------------------------------
+  // The console is drawn on the alternate screen, so the phone's own
+  // scrollback is not available. `vt` keeps a copy of the screen plus the
+  // lines that scrolled off; the scroll keys show a window into that.
+  let vt = null;
+  let scrolling = false;
+  let scrollOffset = 0;
+  let newWhileScrolled = false;
+
+  const termRows = () => process.stdout.rows || 24;
+  const termCols = () => process.stdout.columns || 80;
+
+  const drawScroll = () => {
+    if (!vt) return;
+    const view = vt.renderScroll(scrollOffset, termRows(), termCols(), newWhileScrolled);
+    scrollOffset = view.offset;
+    process.stdout.write(view.text);
+  };
+
+  const leaveScroll = () => {
+    if (!scrolling) return;
+    scrolling = false;
+    scrollOffset = 0;
+    newWhileScrolled = false;
+    if (vt) process.stdout.write(vt.renderLive());
+  };
+
+  const scrollAction = (name) => {
+    if (!vt) return;
+    const page = Math.max(1, termRows() - 2);
+    const max = vt.maxScrollOffset(termRows() - 1);
+    if (!scrolling) {
+      if (name !== 'up' && name !== 'pageup' && name !== 'home') return;   // nothing to scroll into
+      if (max === 0) return;                                              // nothing to show
+      scrolling = true;
+      scrollOffset = 0;
+      newWhileScrolled = false;
+    }
+    if (name === 'up') scrollOffset += 1;
+    else if (name === 'down') scrollOffset -= 1;
+    else if (name === 'pageup') scrollOffset += page;
+    else if (name === 'pagedown') scrollOffset -= page;
+    else if (name === 'home') scrollOffset = max;
+    else if (name === 'end') scrollOffset = 0;
+    scrollOffset = Math.max(0, Math.min(scrollOffset, max));
+    if (scrollOffset === 0) { leaveScroll(); return; }
+    drawScroll();
+  };
+
+  const SCROLL_KEYS = {
+    '\x1b[1;5A': 'up',          // Ctrl+Up
+    '\x1b[1;5B': 'down',        // Ctrl+Down
+    '\x1b[5;5~': 'pageup',      // Ctrl+PgUp
+    '\x1b[6;5~': 'pagedown',    // Ctrl+PgDn
+    '\x1b[1;3A': 'up',          // Alt+Up
+    '\x1b[1;3B': 'down',        // Alt+Down
+    '\x1b[5;3~': 'pageup',      // Alt+PgUp
+    '\x1b[6;3~': 'pagedown',    // Alt+PgDn
+  };
+  const SCROLL_MODE_KEYS = {
+    '\x1b[A': 'up', '\x1b[B': 'down', '\x1bOA': 'up', '\x1bOB': 'down',
+    '\x1b[5~': 'pageup', '\x1b[6~': 'pagedown',
+    '\x1b[H': 'home', '\x1b[F': 'end', '\x1bOH': 'home', '\x1bOF': 'end',
+    '\x1b[1~': 'home', '\x1b[4~': 'end',
+  };
+
+  // Escape sequences handled by the client itself (never sent to the laptop)
+  const onSpecial = (seq) => {
+    if (!opts.scroll) return false;
+    const name = SCROLL_KEYS[seq];
+    if (name) { scrollAction(name); return true; }
+    if (scrolling) {
+      const inMode = SCROLL_MODE_KEYS[seq];
+      if (inMode) { scrollAction(inMode); return true; }
+      leaveScroll();                       // any other special key leaves scroll mode
+      return true;
+    }
+    return false;
+  };
+
+  // While scrolled, the keys below drive the view instead of going to PowerShell
+  const onText = (text) => {
+    if (!scrolling) return false;
+    const chars = [...text];
+    for (let i = 0; i < chars.length; i += 1) {
+      const ch = chars[i];
+      if (ch === 'q' || ch === 'Q' || ch === '\x03') { leaveScroll(); continue; }
+      if (ch === 'k') { scrollAction('up'); continue; }
+      if (ch === 'j') { scrollAction('down'); continue; }
+      if (ch === 'b') { scrollAction('pageup'); continue; }
+      if (ch === ' ' || ch === 'f') { scrollAction('pagedown'); continue; }
+      if (ch === 'g') { scrollAction('home'); continue; }
+      if (ch === 'G') { scrollAction('end'); continue; }
+      // anything else: back to live, and the rest of what was typed belongs
+      // to the laptop (so "qexit" or a fast paste is not swallowed)
+      leaveScroll();
+      const rest = chars.slice(i).join('');
+      if (rest) sendToRemote(Buffer.from(rest, 'utf8'));
+      return true;
+    }
+    return true;
+  };
+
   const input = new TerminalInputFilter(
-    (buf) => { if (bridge) bridge.sendBinary(new Uint8Array(buf)); },
-    () => quit(0)                                        // Ctrl+] detaches
+    sendToRemote,
+    () => quit(0),                                       // Ctrl+] detaches
+    onSpecial,
+    onText
   );
   const startInput = () => {
     if (stdinReady) return;
@@ -446,7 +579,13 @@ async function runInteractive(cfg, opts) {
     }
     process.stdin.resume();
     process.stdin.on('data', (chunk) => input.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
-    if (process.stdout.isTTY) process.stdout.on('resize', sendResize);
+    if (process.stdout.isTTY) process.stdout.on('resize', onResize);
+  };
+
+  const onResize = () => {
+    if (vt) vt.resize(termCols(), termRows());
+    if (scrolling) drawScroll();
+    else sendResize();
   };
 
   const onStarted = (msg) => {
@@ -454,6 +593,12 @@ async function runInteractive(cfg, opts) {
     attempts = 0;
     currentSession = msg.session || currentSession;
     startInput();
+    // the bridge (re)plays the console from the beginning after 'started', so
+    // both the terminal and our screen model start from scratch
+    vt = opts.scroll ? new VirtualScreen(termCols(), termRows(), { scrollbackMax: opts.scrollback }) : null;
+    scrolling = false;
+    scrollOffset = 0;
+    newWhileScrolled = false;
     if (useAltScreen) {
       // the bridge replays the whole console after 'started', so the screen
       // must be blank first - row 1 of the terminal == row 1 of the console
@@ -504,7 +649,11 @@ async function runInteractive(cfg, opts) {
   const connectOnce = async () => {
     const b = new Bridge(opts.url, token);
     b.on('notice', (msg) => process.stderr.write(`\r\nrsh: ${msg.message}\r\n`));
-    b.on('data', (buf) => process.stdout.write(buf));
+    b.on('data', (buf) => {
+      if (vt) vt.feed(buf);
+      if (scrolling) { newWhileScrolled = true; return; }   // the view is frozen while scrolled
+      process.stdout.write(buf);
+    });
     b.on('error', (msg) => {
       if (msg.message === 'session busy') return;
       process.stderr.write(`\r\nrsh: ${msg.message}\r\n`);
@@ -734,7 +883,8 @@ async function runLogin(cfg, opts, prefill) {
 function parseArgs(argv) {
   const opts = {
     url: DEFAULT_URL, cwd: '', shell: 'powershell.exe', session: DEFAULT_SESSION,
-    altScreen: true, reconnect: true, mode: 'auto', prefill: '', rest: [],
+    altScreen: true, reconnect: true, scrollback: 2000, scroll: true,
+    mode: 'auto', prefill: '', rest: [],
   };
   const args = [...argv];
   while (args.length) {
@@ -751,6 +901,17 @@ function parseArgs(argv) {
     if (arg === '--kill-job') { opts.mode = 'kill-job'; opts.prefill = args.shift() || ''; continue; }
     if (arg === '--no-alt-screen') { opts.altScreen = false; continue; }
     if (arg === '--no-reconnect') { opts.reconnect = false; continue; }
+    if (arg === '--no-scroll') { opts.scroll = false; opts.scrollback = 0; continue; }
+    if (arg === '--scrollback') {
+      const n = Number.parseInt(args.shift() || '', 10);
+      if (Number.isFinite(n) && n >= 0) { opts.scrollback = Math.min(50000, n); opts.scroll = n > 0; }
+      continue;
+    }
+    if (arg.startsWith('--scrollback=')) {
+      const n = Number.parseInt(arg.slice(13), 10);
+      if (Number.isFinite(n) && n >= 0) { opts.scrollback = Math.min(50000, n); opts.scroll = n > 0; }
+      continue;
+    }
     if (arg === '-u' || arg === '--url') { opts.url = args.shift() || opts.url; continue; }
     if (arg === '-C' || arg === '--cwd') { opts.cwd = args.shift() || ''; continue; }
     if (arg === '-s' || arg === '--shell') { opts.shell = args.shift() || opts.shell; continue; }
