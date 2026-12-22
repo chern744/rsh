@@ -1,0 +1,6 @@
+# .gitattributes - keep LF line endings (install.sh and shell scripts need them)
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.png binary
+*.jpg binary

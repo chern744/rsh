@@ -1,0 +1,1 @@
+powershell D:/Airl/Remote-Shell/scripts/start-bridge.ps1

@@ -1,0 +1,12 @@
+# secrets - never commit (config/ holds the security token + tunnel token)
+config/
+secret.json
+*.token
+tunnel-token.txt
+
+# runtime
+run/
+logs/
+tmp/
+node_modules/
+npm-debug.log*

@@ -1,45 +1,7 @@
 #!/usr/bin/env bash
-# Install the rsh client on Termux.
-#
-#   pkg install nodejs-lts git
+# Top-level shortcut: install the Termux client from a full clone of this repo.
 #   git clone https://github.com/chern744/rsh ~/rsh
 #   bash ~/rsh/install.sh
-#
-# rsh is installed as a small wrapper in $PREFIX/bin that runs
-# node <clone>/rsh.mjs, so `git pull` updates the installed command.
 set -euo pipefail
-
 DIR="$(cd "$(dirname "$0")" && pwd)"
-PREFIX="${PREFIX:-$HOME/../usr}"
-[ -d "$PREFIX" ] || PREFIX="/data/data/com.termux/files/usr"
-
-if ! command -v node >/dev/null 2>&1; then
-  echo "Node.js is required.  Run:  pkg install nodejs-lts" >&2
-  exit 1
-fi
-
-if ! node -e 'process.exit(typeof WebSocket === "undefined" ? 1 : 0)' 2>/dev/null; then
-  echo "your Node is too old (needs the built-in WebSocket, Node 22+)." >&2
-  echo "Run:  pkg install nodejs-lts" >&2
-  exit 1
-fi
-
-mkdir -p "$PREFIX/bin"
-chmod +x "$DIR/rsh.mjs" 2>/dev/null || true
-[ -f "$DIR/vt.mjs" ] || { echo "vt.mjs is missing from the clone (git pull?)" >&2; exit 1; }
-
-cat > "$PREFIX/bin/rsh" <<EOF
-#!/usr/bin/env bash
-exec node "$DIR/rsh.mjs" "\$@"
-EOF
-chmod +x "$PREFIX/bin/rsh"
-
-echo "Installed: $PREFIX/bin/rsh"
-echo "           -> node $DIR/rsh.mjs"
-echo
-echo "Because the wrapper points into the clone, 'git pull' updates rsh."
-echo
-echo "Next:"
-echo "  rsh --login      # paste the security token from the laptop"
-echo "  rsh              # interactive PowerShell on the laptop"
-echo "  rsh ls           # one-shot command"
+exec bash "$DIR/client/install.sh"
