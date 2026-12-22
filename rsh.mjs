@@ -17,7 +17,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { VirtualScreen } from './vt.mjs';
 
-const VERSION = '1.3.0';
+const VERSION = '1.4.0';
 const PROTOCOL = 3;
 const DEFAULT_URL = process.env.RSH_URL || 'wss://rsh.proksycloud.stream';
 const DEFAULT_SESSION = 'main';
@@ -44,9 +44,9 @@ Options:
   -u, --url <url>        bridge endpoint (default ${DEFAULT_URL})
       --login [token]    prompt for the security token and store it (validated)
       --logout           delete the stored security token
-      --no-alt-screen    draw in the normal screen instead of the alternate screen
-      --scrollback <n>   how many lines to keep for scrolling (default 2000)
-      --no-scroll        do not keep scrollback; Ctrl+Up/Down go to the laptop
+      --alt-screen       draw on the alternate screen instead of inline (no native scrollback)
+      --scrollback <n>   lines kept for the Ctrl+Up view (default 2000)
+      --no-scroll        no scrollback at all; Ctrl+Up/Down go to the laptop
       --no-reconnect     exit instead of re-attaching when the link drops
   -V, --version          client and server version
   -h, --help             this text
@@ -60,14 +60,16 @@ Interactive keys:
   Ctrl+]   detach - the shell keeps running on the laptop; 'rsh' re-attaches
   exit     ends the shell on the laptop
 
-Scrolling (the console is on the alternate screen, so the phone's own
-scrollback is not used - rsh keeps its own):
-  Ctrl+Up / Ctrl+Down        scroll one line (Ctrl+Up starts scrolling)
+Scrolling:
+  Just swipe - the session is drawn inline on the normal screen, so the
+  terminal's own scrollback holds every line that scrolled off the top.
+  rsh also has a built-in viewer:
+  Ctrl+Up / Ctrl+Down        scroll one line (Ctrl+Up starts it)
   Ctrl+PgUp / Ctrl+PgDn      scroll one page
-  while scrolled:  k/j or arrows - line   b/space or PgUp/PgDn - page
-                   g/G or Home/End - top/bottom   q / Esc / Ctrl+C - back to live
-  the prompt band at the bottom shows where you are; new output keeps
-  arriving on the laptop and is marked [new output below]
+  in the viewer:  k/j or arrows - line   b/space or PgUp/PgDn - page
+                  g/G or Home/End - top/bottom   q / Esc / Ctrl+C - back to live
+  (--alt-screen draws on the alternate screen instead; then only the viewer
+   scrolls, because the terminal has no scrollback there)
 
 The security token is asked for at start. Press Enter to reuse the stored one.
 `;
@@ -430,7 +432,11 @@ async function runInteractive(cfg, opts) {
     if (screenActive) {
       writeOut(LEAVE_SCREEN);
       screenActive = false;
+    } else if (!useAltScreen && everAttached) {
+      // inline mode: leave the terminal on a clean line, cursor visible
+      writeOut('\x1b[0m\x1b[?25h\r\n');
     }
+    if (paintTimer) { clearTimeout(paintTimer); paintTimer = null; }
   };
 
   const quit = (code) => {
@@ -461,17 +467,89 @@ async function runInteractive(cfg, opts) {
 
   let stdinReady = false;
 
-  // ---- scrollback ---------------------------------------------------------
-  // The console is drawn on the alternate screen, so the phone's own
-  // scrollback is not available. `vt` keeps a copy of the screen plus the
-  // lines that scrolled off; the scroll keys show a window into that.
+  // ---- screen model + inline painting -------------------------------------
+  // ConPTY paints with absolute cursor positions, so it cannot be dumped
+  // straight into a terminal that already has content. `vt` reproduces the
+  // console locally and the client paints that onto the *normal* screen: the
+  // visible rows are rewritten in place, while lines that scroll off the top
+  // are pushed into the terminal's own scrollback. That is what makes the
+  // phone's native swipe-scrolling work.
   let vt = null;
-  let scrolling = false;
+  let painted = 0;               // scrollback lines already handed to the terminal
+  let suppressHistory = false;   // re-attach: the transcript already has those lines
+  let paintTimer = null;
+  let scrolling = false;         // key-driven view (Ctrl+Up), works with or without alt screen
   let scrollOffset = 0;
   let newWhileScrolled = false;
 
   const termRows = () => process.stdout.rows || 24;
   const termCols = () => process.stdout.columns || 80;
+
+  /** Push newly scrolled-off lines into the terminal history and repaint the screen. */
+  const paint = () => {
+    if (!vt || scrolling) return;
+    const rows = termRows();
+    const cols = termCols();
+    const scrollback = vt.scrollback;
+    const total = scrollback.length;
+    if (suppressHistory) {
+      // after a re-attach the bridge replays the console; those lines are
+      // already in the terminal's transcript, so only the screen is drawn
+      painted = total;
+      process.stdout.write(vt.renderLive());
+      return;
+    }
+    let k = total - painted;
+    if (k < 0) { painted = 0; k = total; }           // model was reset
+    let out = '';
+    if (k > 0 && k <= rows) {
+      // the terminal screen mirrors the console, so k line feeds push exactly
+      // the k lines that just scrolled off into its scrollback
+      out += `\x1b[${rows};1H` + '\r\n'.repeat(k);
+      painted = total;
+      out += vt.renderLive();
+    } else if (k > rows) {
+      // a burst scrolled the whole screen away: clear (history is kept) and
+      // write everything from `painted` on - the surplus goes to scrollback
+      out += '\x1b[0m\x1b[H\x1b[2J';
+      const block = scrollback.slice(painted).concat(vt.screen);
+      for (let i = 0; i < block.length; i += 1) {
+        out += vt.renderRow(block[i], cols);
+        if (i < block.length - 1) out += '\r\n';
+      }
+      painted = total;
+      out += vt.cursorTail(cols);
+    } else {
+      out += vt.renderLive();                       // same rows as before: repaint in place
+    }
+    process.stdout.write(out);
+  };
+
+  /** Repaint from scratch after the screen was taken over (scroll view, resize). */
+  const repaintAll = () => {
+    if (!vt) return;
+    const cols = termCols();
+    const scrollback = vt.scrollback;
+    if (painted > scrollback.length) painted = 0;
+    const block = scrollback.slice(painted).concat(vt.screen);
+    let out = '\x1b[0m\x1b[H\x1b[2J';
+    for (let i = 0; i < block.length; i += 1) {
+      out += vt.renderRow(block[i], cols);
+      if (i < block.length - 1) out += '\r\n';
+    }
+    painted = scrollback.length;
+    out += vt.cursorTail(cols);
+    process.stdout.write(out);
+  };
+
+  const schedulePaint = () => {
+    if (useAltScreen) return;                       // alt screen: raw bytes go out directly
+    if (paintTimer) return;
+    paintTimer = setTimeout(() => {
+      paintTimer = null;
+      paint();
+    }, 12);
+  };
 
   const drawScroll = () => {
     if (!vt) return;
@@ -485,7 +563,9 @@ async function runInteractive(cfg, opts) {
     scrolling = false;
     scrollOffset = 0;
     newWhileScrolled = false;
-    if (vt) process.stdout.write(vt.renderLive());
+    if (!vt) return;
+    if (useAltScreen) process.stdout.write(vt.renderLive());
+    else repaintAll();                 // the scroll view took the screen over: rebuild it
   };
 
   const scrollAction = (name) => {
@@ -584,8 +664,9 @@ async function runInteractive(cfg, opts) {
 
   const onResize = () => {
     if (vt) vt.resize(termCols(), termRows());
+    sendResize();
     if (scrolling) drawScroll();
-    else sendResize();
+    else if (!useAltScreen) repaintAll();
   };
 
   const onStarted = (msg) => {
@@ -596,6 +677,8 @@ async function runInteractive(cfg, opts) {
     // the bridge (re)plays the console from the beginning after 'started', so
     // both the terminal and our screen model start from scratch
     vt = opts.scroll ? new VirtualScreen(termCols(), termRows(), { scrollbackMax: opts.scrollback }) : null;
+    painted = 0;
+    suppressHistory = everAttached && !useAltScreen;
     scrolling = false;
     scrollOffset = 0;
     newWhileScrolled = false;
@@ -604,6 +687,8 @@ async function runInteractive(cfg, opts) {
       // must be blank first - row 1 of the terminal == row 1 of the console
       writeOut('\x1b[H\x1b[2J');
       screenActive = true;
+    } else if (vt) {
+      schedulePaint();
     }
     if (msg.reattached) {
       process.stderr.write(`\r\n\x1b[2m[rsh] re-attached to shell "${msg.session}"\x1b[0m\r\n`);
@@ -652,7 +737,8 @@ async function runInteractive(cfg, opts) {
     b.on('data', (buf) => {
       if (vt) vt.feed(buf);
       if (scrolling) { newWhileScrolled = true; return; }   // the view is frozen while scrolled
-      process.stdout.write(buf);
+      if (useAltScreen) process.stdout.write(buf);          // alt screen: console bytes go out as they are
+      else if (vt) schedulePaint();                         // inline: repaint from the model
     });
     b.on('error', (msg) => {
       if (msg.message === 'session busy') return;
@@ -883,7 +969,7 @@ async function runLogin(cfg, opts, prefill) {
 function parseArgs(argv) {
   const opts = {
     url: DEFAULT_URL, cwd: '', shell: 'powershell.exe', session: DEFAULT_SESSION,
-    altScreen: true, reconnect: true, scrollback: 2000, scroll: true,
+    altScreen: false, reconnect: true, scrollback: 2000, scroll: true,
     mode: 'auto', prefill: '', rest: [],
   };
   const args = [...argv];
@@ -900,6 +986,7 @@ function parseArgs(argv) {
     if (arg === '--job') { opts.mode = 'job'; opts.prefill = args.shift() || ''; continue; }
     if (arg === '--kill-job') { opts.mode = 'kill-job'; opts.prefill = args.shift() || ''; continue; }
     if (arg === '--no-alt-screen') { opts.altScreen = false; continue; }
+    if (arg === '--alt-screen') { opts.altScreen = true; continue; }
     if (arg === '--no-reconnect') { opts.reconnect = false; continue; }
     if (arg === '--no-scroll') { opts.scroll = false; opts.scrollback = 0; continue; }
     if (arg === '--scrollback') {
