@@ -77,6 +77,7 @@ tools — and the console is resized to your phone's window.
 | `rsh --logout` | delete the stored token |
 | `rsh -u wss://other.host` | use a different bridge |
 | `rsh --no-reconnect` | exit instead of re-attaching when the link drops |
+| `rsh --scrollback 500` | how many lines to keep for scrolling (default 2000) |
 | `rsh --version` | client version and endpoint |
 
 ### The shell is persistent
@@ -121,6 +122,36 @@ Nothing on the laptop stops because the phone lost the network:
 
 * finished jobs stay inspectable for 15 minutes (output + exit code), then they
   are forgotten; `rsh --kill-job j3` stops a running one.
+
+### Scrolling
+
+The console runs on the terminal's alternate screen (that is what keeps the
+cursor in the right place), so the phone's own scrollback has nothing to show.
+`rsh` keeps its own scrollback instead — the last 2000 lines — and scrolls it
+with keys:
+
+| Key | Effect |
+|---|---|
+| `Ctrl+Up` / `Ctrl+Down` | scroll up / down one line (`Ctrl+Up` starts scrolling) |
+| `Ctrl+PgUp` / `Ctrl+PgDn` | scroll a page |
+| while scrolled: `k` `j` or arrows | line up / down |
+| while scrolled: `b` / space | page up / down |
+| while scrolled: `g` / `G` (or Home / End) | top / bottom |
+| while scrolled: `q`, `Esc`, `Ctrl+C` | back to the live screen |
+| anything else typed | returns to live and goes to PowerShell |
+
+While you are scrolled, the bottom band shows where you are
+(`rsh scroll  12 lines up  (38-60 of 97)`), new output keeps arriving on the
+laptop and is flagged `[new output below]`, and the live prompt is frozen. The
+moment you go back, the current screen is repainted exactly as the laptop has
+it.
+
+Termux sends `Ctrl+Up`/`Ctrl+Down` as `ESC[1;5A` / `ESC[1;5B`, so hold `CTRL`
+on the extra-keys row and tap ↑ / ↓ (add `PGUP`/`PGDN` to `extra-keys` in
+`~/.termux/termux.properties` if you want paging keys too).
+
+`--scrollback <n>` changes how many lines are kept (0 / `--no-scroll` turns the
+whole thing off and sends `Ctrl+Up/Down` to the laptop instead).
 
 ### Keys in the interactive session
 
