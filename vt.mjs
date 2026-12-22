@@ -247,7 +247,10 @@ export class VirtualScreen {
       case 'G': case '`': this.col = clamp(this.params()[0] - 1, 0, this.cols - 1); break;
       case 'd': this.row = clamp(this.params()[0] - 1, 0, this.rows - 1); break;
       case 'H': case 'f': {
-        const [r, c] = this.params();
+        // ESC[H means ESC[1;1H, ESC[7H means ESC[7;1H - missing parts are 1
+        const p = this.params();
+        const r = p[0] === undefined ? 1 : p[0];
+        const c = p[1] === undefined ? 1 : p[1];
         this.row = clamp(r - 1, 0, this.rows - 1);
         this.col = clamp(c - 1, 0, this.cols - 1);
         break;
@@ -473,6 +476,13 @@ export class VirtualScreen {
     return out;
   }
 
+  /** ANSI to put the cursor back where the console has it (+ cursor visibility). */
+  cursorTail(cols = this.cols) {
+    let out = `\x1b[${this.row + 1};${Math.min(cols, this.col + 1)}H`;
+    out += this.cursorVisible ? '\x1b[?25h' : '\x1b[?25l';
+    return out;
+  }
+
   /** The live screen as it should look right now (clears, draws, places cursor). */
   renderLive() {
     let out = '\x1b[0m\x1b[H\x1b[2J';
@@ -480,9 +490,13 @@ export class VirtualScreen {
       if (r > 0) out += '\r\n';
       out += this.renderRow(this.screen[r]);
     }
-    out += `\x1b[${this.row + 1};${Math.min(this.cols, this.col + 1)}H`;
-    out += this.cursorVisible ? '\x1b[?25h' : '\x1b[?25l';
+    out += this.cursorTail();
     return out;
+  }
+
+  /** One line of a scrollback entry (or screen row) as printable text. */
+  renderLine(line, cols = this.cols) {
+    return this.renderRow(line, cols);
   }
 
   /** Total lines available to scroll through (scrollback + screen). */
@@ -526,5 +540,6 @@ export class VirtualScreen {
 }
 
 function clamp(value, min, max) {
+  if (!Number.isFinite(value)) return min;
   return Math.min(max, Math.max(min, value));
 }
