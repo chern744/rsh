@@ -26,6 +26,7 @@ fi
 
 mkdir -p "$PREFIX/bin"
 chmod +x "$DIR/rsh.mjs" 2>/dev/null || true
+[ -f "$DIR/vt.mjs" ] || { echo "vt.mjs is missing from the clone (git pull?)" >&2; exit 1; }
 
 cat > "$PREFIX/bin/rsh" <<EOF
 #!/usr/bin/env bash
