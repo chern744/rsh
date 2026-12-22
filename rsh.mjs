@@ -529,6 +529,13 @@ async function runInteractive(cfg, opts) {
     if (ready.protocol && ready.protocol < PROTOCOL) {
       process.stderr.write(`rsh: the laptop bridge is older (protocol ${ready.protocol}, client ${PROTOCOL}) - restart it on the laptop\n`);
     }
+    // Switch to the alternate screen before the first console byte can arrive,
+    // so the console's row 1 is the terminal's row 1 (on a re-connect we are
+    // already on it and 'started' clears it for the replay).
+    if (useAltScreen && !screenActive) {
+      writeOut(ENTER_SCREEN);
+      screenActive = true;
+    }
     bridge = b;
     b.sendJson({
       type: 'shell',
