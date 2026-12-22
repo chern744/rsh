@@ -125,33 +125,37 @@ Nothing on the laptop stops because the phone lost the network:
 
 ### Scrolling
 
-The console runs on the terminal's alternate screen (that is what keeps the
-cursor in the right place), so the phone's own scrollback has nothing to show.
-`rsh` keeps its own scrollback instead — the last 2000 lines — and scrolls it
-with keys:
+Just swipe — like in any other terminal. `rsh` paints the session **inline on
+the normal screen** (it keeps a local copy of the console and repaints the
+visible rows, while every line that scrolls off the top is pushed into Termux's
+own scrollback). So the whole session transcript is there to swipe through, the
+cursor still lands where it should, and new output keeps arriving on the laptop
+while you read back.
+
+`rsh` also has a built-in viewer for the same buffer (handy with
+`--alt-screen`, or on a terminal with no scrollback of its own):
 
 | Key | Effect |
 |---|---|
-| `Ctrl+Up` / `Ctrl+Down` | scroll up / down one line (`Ctrl+Up` starts scrolling) |
+| `Ctrl+Up` / `Ctrl+Down` | scroll one line (`Ctrl+Up` opens the viewer) |
 | `Ctrl+PgUp` / `Ctrl+PgDn` | scroll a page |
-| while scrolled: `k` `j` or arrows | line up / down |
-| while scrolled: `b` / space | page up / down |
-| while scrolled: `g` / `G` (or Home / End) | top / bottom |
-| while scrolled: `q`, `Esc`, `Ctrl+C` | back to the live screen |
+| in the viewer: `k` `j` or arrows | line up / down |
+| in the viewer: `b` / space | page up / down |
+| in the viewer: `g` / `G` (or Home / End) | top / bottom |
+| in the viewer: `q`, `Esc`, `Ctrl+C` | back to the live screen |
 | anything else typed | returns to live and goes to PowerShell |
 
-While you are scrolled, the bottom band shows where you are
-(`rsh scroll  12 lines up  (38-60 of 97)`), new output keeps arriving on the
-laptop and is flagged `[new output below]`, and the live prompt is frozen. The
-moment you go back, the current screen is repainted exactly as the laptop has
-it.
+While the viewer is open the bottom row shows where you are
+(`rsh scroll  12 lines up  (38-60 of 97)`), the live screen is frozen and new
+output is flagged `[new output below]`; leaving repaints the live screen
+exactly as the laptop has it.
 
-Termux sends `Ctrl+Up`/`Ctrl+Down` as `ESC[1;5A` / `ESC[1;5B`, so hold `CTRL`
-on the extra-keys row and tap ↑ / ↓ (add `PGUP`/`PGDN` to `extra-keys` in
-`~/.termux/termux.properties` if you want paging keys too).
+Termux sends `Ctrl+Up`/`Ctrl+Down` as `ESC[1;5A` / `ESC[1;5B` — hold `CTRL` on
+the extra-keys row and tap ↑/↓.
 
-`--scrollback <n>` changes how many lines are kept (0 / `--no-scroll` turns the
-whole thing off and sends `Ctrl+Up/Down` to the laptop instead).
+`--alt-screen` draws on the alternate screen instead (no native scrollback,
+only the viewer scrolls). `--scrollback <n>` sets how many lines the viewer
+keeps (default 2000); `--no-scroll` turns the model and the keys off.
 
 ### Keys in the interactive session
 
@@ -161,10 +165,6 @@ whole thing off and sends `Ctrl+Up/Down` to the laptop instead).
 | `Ctrl+]` | detach — leave the shell running, back to Termux |
 | `exit` | end the shell on the laptop |
 | arrows, Tab, F7, PgUp/PgDn | normal PowerShell / PSReadLine behaviour |
-
-The session is drawn on the terminal's alternate screen (like `vim` or `tmux`),
-so the cursor stays where it should; leaving restores your Termux prompt, the
-cursor and all input modes. `--no-alt-screen` draws inline instead.
 
 ### Piping and scripts
 
