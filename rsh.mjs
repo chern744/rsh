@@ -16,8 +16,8 @@ import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 
-const VERSION = '1.1.0';
-const PROTOCOL = 2;
+const VERSION = '1.2.0';
+const PROTOCOL = 3;
 const DEFAULT_URL = process.env.RSH_URL || 'wss://rsh.proksycloud.stream';
 const DEFAULT_SESSION = 'main';
 
@@ -37,12 +37,20 @@ Options:
   -S, --session <name>   named shell to open or re-attach to (default "${DEFAULT_SESSION}")
       --sessions         list the shells alive on the laptop
       --kill-session <name>  stop a shell on the laptop
+      --jobs             list background commands (one-shot jobs) on the laptop
+      --job <id>         print a job's output and exit code (waits if it is still running)
+      --kill-job <id>    stop a background job
   -u, --url <url>        bridge endpoint (default ${DEFAULT_URL})
       --login [token]    prompt for the security token and store it (validated)
       --logout           delete the stored security token
       --no-alt-screen    draw in the normal screen instead of the alternate screen
+      --no-reconnect     exit instead of re-attaching when the link drops
   -V, --version          client and server version
   -h, --help             this text
+
+Everything keeps running on the laptop when the connection breaks:
+  * interactive shell - the client re-attaches automatically when the link is back
+  * one-shot command  - it becomes a background job; 'rsh --job <id>' picks it up
 
 Interactive keys:
   Ctrl+C   interrupts the command running on the laptop
@@ -380,10 +388,15 @@ async function getToken(cfg) {
 
 async function runInteractive(cfg, opts) {
   const token = await getToken(cfg);
-  const bridge = new Bridge(opts.url, token);
+  let bridge = null;              // current connection (replaced on reconnect)
   let finished = false;
   let rawEnabled = false;
   let screenActive = false;
+  let attached = false;           // console live on the current connection
+  let everAttached = false;
+  let attempts = 0;
+  let reconnectTimer = null;
+  let currentSession = opts.session;
   const useAltScreen = opts.altScreen && process.stdout.isTTY;
 
   const restore = () => {
@@ -400,45 +413,33 @@ async function runInteractive(cfg, opts) {
   const quit = (code) => {
     if (finished) return;
     finished = true;
-    bridge.close();
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    if (bridge) bridge.close();
     restore();
     process.exit(code);
   };
 
-  const onSignal = () => quit(0);
-  process.on('SIGTERM', onSignal);
-  process.on('SIGHUP', onSignal);
-
-  let ready;
-  try {
-    ready = await bridge.connect();
-  } catch (err) {
-    fatal(err.message);
-    return;
-  }
-
-  if (ready.protocol && ready.protocol < PROTOCOL) {
-    process.stderr.write(`rsh: the laptop bridge is older (protocol ${ready.protocol}, client ${PROTOCOL}) - restart it on the laptop\n`);
-  }
-
-  let started = false;
-
-  const input = new TerminalInputFilter(
-    (buf) => bridge.sendBinary(new Uint8Array(buf)),
-    () => quit(0)
-  );
+  process.on('SIGTERM', () => quit(0));
+  process.on('SIGHUP', () => quit(0));
 
   const sendResize = () => {
-    bridge.sendJson({
-      type: 'resize',
-      cols: process.stdout.columns || 80,
-      rows: process.stdout.rows || 24,
-    });
+    if (bridge) {
+      bridge.sendJson({
+        type: 'resize',
+        cols: process.stdout.columns || 80,
+        rows: process.stdout.rows || 24,
+      });
+    }
   };
 
-  const begin = (msg) => {
-    if (started) return;
-    started = true;
+  let stdinReady = false;
+  const input = new TerminalInputFilter(
+    (buf) => { if (bridge) bridge.sendBinary(new Uint8Array(buf)); },
+    () => quit(0)                                        // Ctrl+] detaches
+  );
+  const startInput = () => {
+    if (stdinReady) return;
+    stdinReady = true;
     if (process.stdin.isTTY) {
       process.stdin.setRawMode(true);
       rawEnabled = true;
@@ -446,58 +447,108 @@ async function runInteractive(cfg, opts) {
     process.stdin.resume();
     process.stdin.on('data', (chunk) => input.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
     if (process.stdout.isTTY) process.stdout.on('resize', sendResize);
+  };
+
+  const onStarted = (msg) => {
+    attached = true;
+    attempts = 0;
+    currentSession = msg.session || currentSession;
+    startInput();
     if (useAltScreen) {
-      // already switched before the first byte arrived; make sure and home
+      // the bridge replays the whole console after 'started', so the screen
+      // must be blank first - row 1 of the terminal == row 1 of the console
       writeOut('\x1b[H\x1b[2J');
       screenActive = true;
     }
-    if (msg && msg.reattached) {
+    if (msg.reattached) {
       process.stderr.write(`\r\n\x1b[2m[rsh] re-attached to shell "${msg.session}"\x1b[0m\r\n`);
+    } else if (everAttached) {
+      process.stderr.write(`\r\n\x1b[2m[rsh] the old shell is gone - started "${msg.session}"\x1b[0m\r\n`);
     }
+    everAttached = true;
     sendResize();
   };
 
-  bridge.on('started', begin);
-  bridge.on('notice', (msg) => process.stderr.write(`\r\nrsh: ${msg.message}\r\n`));
-  bridge.on('data', (buf) => process.stdout.write(buf));
-  bridge.on('error', (msg) => {
-    if (msg.message === 'session busy') return;
-    process.stderr.write(`\r\nrsh: ${msg.message}\r\n`);
-  });
-  bridge.on('exit', (msg) => {
-    const code = typeof msg.code === 'number' ? msg.code : 0;
-    restore();
-    writeOut(`\r\n\x1b[2m[rsh] shell closed (${code})\x1b[0m\r\n`);
-    quit(code);
-  });
-  bridge.on('close', (info) => {
+  const onDisconnected = (info) => {
+    attached = false;
     if (finished) return;
-    restore();
-    if (!started) {
-      process.stderr.write(`rsh: ${bridge.describeClose(info.code, info.reason).message}\n`);
+    const message = bridge ? bridge.describeClose(info.code, info.reason).message : 'connection closed';
+    // auth / capacity problems will not fix themselves by retrying
+    if (info.code === 4401 || info.code === 4403 || info.code === 429 || info.code === 503) {
+      restore();
+      process.stderr.write(`rsh: ${message}\n`);
       process.exit(1);
     }
-    process.stderr.write(`rsh: ${bridge.describeClose(info.code, info.reason).message}\n`);
-    process.exit(info.code === 1000 ? 0 : 1);
-  });
+    if (!opts.reconnect) {
+      restore();
+      process.stderr.write(`rsh: ${message}\n`);
+      process.exit(everAttached ? 1 : 1);
+    }
+    // the shell keeps running on the laptop; just get back to it
+    attempts += 1;
+    if (attempts > 90) {
+      restore();
+      process.stderr.write(`\r\nrsh: giving up after ${attempts} tries (${message})\r\n`);
+      process.exit(1);
+    }
+    const delay = Math.min(5000, 400 * (2 ** Math.min(attempts - 1, 4)));
+    if (attempts === 1) {
+      process.stderr.write(`\r\n\x1b[2m[rsh] ${message}\r\n[rsh] the shell keeps running - reconnecting…\x1b[0m\r\n`);
+    } else if (attempts % 5 === 0) {
+      process.stderr.write(`\r\n\x1b[2m[rsh] still trying to reach the laptop (attempt ${attempts})…\x1b[0m\r\n`);
+    }
+    reconnectTimer = setTimeout(() => { connectOnce().catch(() => {}); }, delay);
+    reconnectTimer.unref();
+  };
 
-  // Switch to the alternate screen before the first console byte can arrive,
-  // so the console's row 1 is the terminal's row 1.
-  if (useAltScreen) {
-    writeOut(ENTER_SCREEN);
-    screenActive = true;
+  const connectOnce = async () => {
+    const b = new Bridge(opts.url, token);
+    b.on('notice', (msg) => process.stderr.write(`\r\nrsh: ${msg.message}\r\n`));
+    b.on('data', (buf) => process.stdout.write(buf));
+    b.on('error', (msg) => {
+      if (msg.message === 'session busy') return;
+      process.stderr.write(`\r\nrsh: ${msg.message}\r\n`);
+    });
+    b.on('started', onStarted);
+    b.on('exit', (msg) => {
+      const code = typeof msg.code === 'number' ? msg.code : 0;
+      finished = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      restore();
+      writeOut(`\r\n\x1b[2m[rsh] shell closed (${code})\x1b[0m\r\n`);
+      b.close();
+      process.exit(code);
+    });
+    b.on('close', (info) => { if (bridge === b) onDisconnected(info); });
+    let ready;
+    try {
+      ready = await b.connect();
+    } catch (err) {
+      throw err;
+    }
+    if (ready.protocol && ready.protocol < PROTOCOL) {
+      process.stderr.write(`rsh: the laptop bridge is older (protocol ${ready.protocol}, client ${PROTOCOL}) - restart it on the laptop\n`);
+    }
+    bridge = b;
+    b.sendJson({
+      type: 'shell',
+      session: currentSession,
+      cols: process.stdout.columns || 80,
+      rows: process.stdout.rows || 24,
+      shell: opts.shell,
+    });
+  };
+
+  // first connection: errors here are worth reporting as a hard failure
+  try {
+    await connectOnce();
+  } catch (err) {
+    fatal(err.message);
+    return;
   }
 
-  bridge.sendJson({
-    type: 'shell',
-    session: opts.session,
-    cols: process.stdout.columns || 80,
-    rows: process.stdout.rows || 24,
-    shell: opts.shell,
-  });
-
   setTimeout(() => {
-    if (!started && !finished) {
+    if (!attached && !finished && !reconnectTimer) {
       process.stderr.write('rsh: the laptop did not open a shell (bridge version mismatch?)\n');
       quit(1);
     }
@@ -517,6 +568,83 @@ async function runExec(cfg, opts, argv) {
   }
 
   let code = 0;
+  let jobId = '';
+  await new Promise((resolve) => {
+    let done = false;
+    const finish = (c) => {
+      if (done) return;
+      done = true;
+      code = typeof c === 'number' ? c : 1;
+      bridge.close();
+      resolve();
+    };
+    bridge.on('started', (msg) => { if (msg.job) jobId = msg.job; });
+    bridge.on('data', (buf) => process.stdout.write(buf));
+    bridge.on('error', (msg) => { process.stderr.write(`rsh: ${msg.message}\n`); finish(1); });
+    bridge.on('exit', (msg) => finish(typeof msg.code === 'number' ? msg.code : 0));
+    bridge.on('close', (info) => {
+      if (done) return;
+      // the command is a background job on the laptop: a dead link does not
+      // stop it, it only stops us from watching
+      if (jobId && info.code !== 1000) {
+        process.stderr.write(`rsh: connection lost - job ${jobId} keeps running on the laptop\n` +
+          `     pick it up with:  rsh --job ${jobId}\n`);
+        finish(1);
+        return;
+      }
+      process.stderr.write(`rsh: ${bridge.describeClose(info.code, info.reason).message}\n`);
+      finish(1);
+    });
+    bridge.sendJson({ type: 'exec', cmd, cwd: opts.cwd || '' });
+    setTimeout(() => { if (!done) { process.stderr.write('rsh: timed out waiting for the laptop\n'); finish(124); } }, 12 * 3600_000).unref();
+  });
+
+  process.exit(code);
+}
+
+async function runJobs(cfg, opts, killId) {
+  const token = await getToken(cfg);
+  const bridge = new Bridge(opts.url, token);
+  try {
+    await bridge.connect();
+  } catch (err) {
+    fatal(err.message);
+    return;
+  }
+  await new Promise((resolve) => {
+    const finish = () => { bridge.close(); resolve(); };
+    bridge.on('jobs', (msg) => {
+      const list = msg.jobs || [];
+      if (!list.length) {
+        process.stdout.write('no jobs on the laptop\n');
+      } else {
+        process.stdout.write('JOB    STATE    EXIT  AGE     CMD\n');
+        for (const j of list) {
+          process.stdout.write(
+            `${String(j.id).padEnd(6)} ${String(j.state).padEnd(8)} ${String(j.code === null || j.code === undefined ? '-' : j.code).padEnd(5)} ` +
+            `${String((j.ageSec || 0) + 's').padEnd(7)} ${String(j.cmd || '').slice(0, 70)}\n`
+          );
+        }
+      }
+      finish();
+    });
+    bridge.on('error', (msg) => { process.stderr.write(`rsh: ${msg.message}\n`); finish(); });
+    bridge.on('close', () => { finish(); });
+    bridge.sendJson(killId ? { type: 'kill-job', job: killId } : { type: 'jobs' });
+  });
+  process.exit(0);
+}
+
+async function runJob(cfg, opts, id) {
+  const token = await getToken(cfg);
+  const bridge = new Bridge(opts.url, token);
+  try {
+    await bridge.connect();
+  } catch (err) {
+    fatal(err.message);
+    return;
+  }
+  let code = 1;
   await new Promise((resolve) => {
     let done = false;
     const finish = (c) => {
@@ -527,18 +655,17 @@ async function runExec(cfg, opts, argv) {
       resolve();
     };
     bridge.on('data', (buf) => process.stdout.write(buf));
-    bridge.on('error', (msg) => { process.stderr.write(`rsh: ${msg.message}\n`); finish(1); });
+    bridge.on('error', (msg) => { process.stderr.write(`rsh: ${msg.message}\n`); finish(2); });
     bridge.on('exit', (msg) => finish(typeof msg.code === 'number' ? msg.code : 0));
     bridge.on('close', (info) => {
       if (!done) {
-        process.stderr.write(`rsh: ${bridge.describeClose(info.code, info.reason).message}\n`);
+        process.stderr.write(`rsh: connection lost - job ${id} keeps running\n`);
         finish(1);
       }
     });
-    bridge.sendJson({ type: 'exec', cmd, cwd: opts.cwd || '' });
-    setTimeout(() => { if (!done) { process.stderr.write('rsh: timed out waiting for the laptop\n'); finish(124); } }, 12 * 3600_000).unref();
+    bridge.sendJson({ type: 'watch', job: id });
+    setTimeout(() => { if (!done) { process.stderr.write('rsh: timed out waiting for the job\n'); finish(124); } }, 12 * 3600_000).unref();
   });
-
   process.exit(code);
 }
 
@@ -600,7 +727,7 @@ async function runLogin(cfg, opts, prefill) {
 function parseArgs(argv) {
   const opts = {
     url: DEFAULT_URL, cwd: '', shell: 'powershell.exe', session: DEFAULT_SESSION,
-    altScreen: true, mode: 'auto', prefill: '', rest: [],
+    altScreen: true, reconnect: true, mode: 'auto', prefill: '', rest: [],
   };
   const args = [...argv];
   while (args.length) {
@@ -612,7 +739,11 @@ function parseArgs(argv) {
     if (arg === '--logout') { opts.mode = 'logout'; continue; }
     if (arg === '--sessions') { opts.mode = 'sessions'; continue; }
     if (arg === '--kill-session') { opts.mode = 'kill-session'; opts.prefill = args.shift() || ''; continue; }
+    if (arg === '--jobs') { opts.mode = 'jobs'; continue; }
+    if (arg === '--job') { opts.mode = 'job'; opts.prefill = args.shift() || ''; continue; }
+    if (arg === '--kill-job') { opts.mode = 'kill-job'; opts.prefill = args.shift() || ''; continue; }
     if (arg === '--no-alt-screen') { opts.altScreen = false; continue; }
+    if (arg === '--no-reconnect') { opts.reconnect = false; continue; }
     if (arg === '-u' || arg === '--url') { opts.url = args.shift() || opts.url; continue; }
     if (arg === '-C' || arg === '--cwd') { opts.cwd = args.shift() || ''; continue; }
     if (arg === '-s' || arg === '--shell') { opts.shell = args.shift() || opts.shell; continue; }
@@ -654,6 +785,17 @@ async function main() {
   if (opts.mode === 'kill-session') {
     if (!opts.prefill) fatal('--kill-session needs a session name (see rsh --sessions)');
     await runSessions(cfg, opts, opts.prefill);
+    return;
+  }
+  if (opts.mode === 'jobs') { await runJobs(cfg, opts, ''); return; }
+  if (opts.mode === 'kill-job') {
+    if (!opts.prefill) fatal('--kill-job needs a job id (see rsh --jobs)');
+    await runJobs(cfg, opts, opts.prefill);
+    return;
+  }
+  if (opts.mode === 'job') {
+    if (!opts.prefill) fatal('--job needs a job id (see rsh --jobs)');
+    await runJob(cfg, opts, opts.prefill);
     return;
   }
   if (opts.rest.length === 0) {
