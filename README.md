@@ -70,9 +70,13 @@ tools — and the console is resized to your phone's window.
 | `rsh -s cmd` | interactive session running `cmd.exe` instead of PowerShell |
 | `rsh --sessions` | list the shells alive on the laptop |
 | `rsh --kill-session work` | stop one of them |
+| `rsh --jobs` | list background commands on the laptop |
+| `rsh --job j3` | show a job's output (waits if it is still running) and use its exit code |
+| `rsh --kill-job j3` | stop a background job |
 | `rsh --login [token]` | store / change the security token |
 | `rsh --logout` | delete the stored token |
 | `rsh -u wss://other.host` | use a different bridge |
+| `rsh --no-reconnect` | exit instead of re-attaching when the link drops |
 | `rsh --version` | client version and endpoint |
 
 ### The shell is persistent
@@ -88,8 +92,35 @@ Your shell lives on the laptop, not on the phone:
 * sessions are named (`main` by default, `-S <name>` for others). Open a second
   `rsh` while one is attached and it gets its own `main-2` instead of stealing
   yours; `rsh --sessions` shows what is running and who is attached;
-* a shell nobody has touched for 15 minutes is closed on the laptop;
+* a shell nobody has touched for 15 minutes is closed on the laptop — but a
+  shell that is still printing (a build, a dev server) is **never** closed by
+  that timer;
 * `exit` closes the shell for good.
+
+### When the connection breaks
+
+Nothing on the laptop stops because the phone lost the network:
+
+* **interactive shell** — `rsh` notices the drop (`[rsh] … reconnecting…`),
+  retries with a short backoff and re-attaches to the same shell by itself.
+  Output produced while you were away is replayed, so the build that was
+  running is on screen when the link is back. Nothing to re-type.
+  `--no-reconnect` turns this off.
+* **one-shot command** — `rsh npm run build` is a background job on the laptop
+  (id `j3`, say). If the link dies, the client tells you
+  `job j3 keeps running on the laptop` and exits; the process carries on and
+  its output is kept. Pick it up later:
+
+  ```console
+  ~ $ rsh --jobs
+  JOB    STATE    EXIT  AGE     CMD
+  j3     running  -     12s     npm run build
+  ~ $ rsh --job j3
+  ...the output so far, then live output until it ends (exit code is the job's)
+  ```
+
+* finished jobs stay inspectable for 15 minutes (output + exit code), then they
+  are forgotten; `rsh --kill-job j3` stops a running one.
 
 ### Keys in the interactive session
 
@@ -120,11 +151,12 @@ Exit codes come back, so `rsh npm test && echo ok` works in Termux.
 | Message | Meaning | Fix |
 |---|---|---|
 | `invalid security token` | the stored token is not the laptop's | `rsh --login` with the token from `config\security_token.txt` |
-| `cannot reach wss://rsh.proksycloud.stream` | no connection to Cloudflare, or the laptop's bridge is down | check the phone's internet; on the laptop run `scripts\start-bridge.ps1` |
+| `cannot reach wss://rsh.proksycloud.stream` | no connection to Cloudflare, or the laptop's bridge is down | the interactive shell retries by itself; if it stays offline, check the laptop with `scripts\start-bridge.ps1` |
 | `the laptop did not answer in time` | tunnel up, bridge not listening | same as above; laptop log: `logs\bridge.log` |
 | `too many wrong tokens` | 5 failed attempts from this address | wait 10 minutes |
-| `the laptop is busy` | 8 sessions already open | `rsh --sessions`, then `rsh --kill-session <name>` |
+| `the laptop is busy` | 8 sessions open | `rsh --sessions`, then `rsh --kill-session <name>` |
 | `the laptop bridge is older (protocol N)` | bridge not restarted after an update | restart it on the laptop |
+| `giving up after N tries` | the link stayed down for ~10 minutes of retrying | start `rsh` again when you are back online |
 | `this Node has no WebSocket` | Node older than 22 | `pkg install nodejs-lts` |
 | `rsh: command not found` | not installed | `bash ~/rsh/install.sh` |
 
