@@ -30,8 +30,8 @@ const TOPICS = ['termux', 'remote-shell', 'powershell', 'conpty', 'windows', 'cl
 
 // files that must exist and keep their executable bit in the published tree
 const EXECUTABLE = ['install.sh', 'client/install.sh', 'client/rsh.mjs'];
-// files that must NOT be in the published tree (old client-only layout)
-const MUST_BE_GONE = ['rsh.mjs', 'vt.mjs', 'rcmd.mjs'];
+// files that must NOT be in the published tree (retired layout / tooling)
+const MUST_BE_GONE = ['rcmd.mjs', 'scripts/publish-client.js', 'scripts/push-repo.js'];
 
 if (!TOKEN) { console.error('missing GITHUB_ACCESS_TOKEN'); process.exit(1); }
 
@@ -123,7 +123,7 @@ try {
     console.log(`metadata: description ${meta.ok ? 'updated' : 'unchanged (' + meta.status + ')'}, topics ${top.ok ? 'updated' : 'unchanged (' + top.status + ')'}`);
 
     // verify the published tree
-    const EXPECTED = ['README.md', 'install.sh', 'client/rsh.mjs', 'client/vt.mjs', 'server/server.js', 'server/pty_host.py'];
+    const EXPECTED = ['README.md', 'install.sh', 'rsh.mjs', 'vt.mjs', 'client/rsh.mjs', 'client/vt.mjs', 'server/server.js', 'server/pty_host.py'];
     let trouble = 0;
     for (const file of EXPECTED) {
       const r = await gh('GET', `/repos/${OWNER}/${REPO}/contents/${file}?ref=${BRANCH}`);

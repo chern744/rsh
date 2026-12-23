@@ -6,11 +6,13 @@
 #   bash ~/rsh/install.sh
 #
 # rsh is installed as a small wrapper in $PREFIX/bin that runs
-# node <clone>/rsh.mjs, so `git pull` updates the installed command.
+# node <clone>/client/rsh.mjs, so `git pull` updates the installed command.
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
-# works whether run from a clone of the full repo or from client/ alone
+# full repo: prefer client/rsh.mjs under the clone root; old client-only
+# layout: rsh.mjs sits next to install.sh
+if [ -f "$DIR/client/rsh.mjs" ]; then DIR="$DIR/client"; fi
 [ -f "$DIR/rsh.mjs" ] || DIR="$(cd "$DIR/.." && pwd)/client"
 [ -f "$DIR/rsh.mjs" ] || { echo "rsh.mjs not found next to this script" >&2; exit 1; }
 PREFIX="${PREFIX:-$HOME/../usr}"

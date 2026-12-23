@@ -275,6 +275,7 @@ listening — each with the exact command to fix it.
 | `scripts/setup-cloudflare.js` | DNS CNAME + tunnel ingress (`npm run setup`) |
 | `scripts/fetch-tunnel-token.js` | tunnel token → `config/tunnel-token.txt` |
 | `scripts/publish.js` | publish the whole project to GitHub (`npm run publish`) |
+| `rsh.mjs`, `vt.mjs` (repo root) | thin shims into `client/`, so clones made from the old client-only layout keep working after `git pull` |
 | `install.sh` | top-level shortcut for `client/install.sh` |
 | `start.bat` | double-click start on Windows |
 | `test/*.mjs`, `test/*.py` | test suite (below) |

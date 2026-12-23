@@ -97,17 +97,23 @@ console.log('public repo chern744/rsh (raw.githubusercontent.com)');
   }
   check(`${fetched}/${files.length} public files fetched and clean`, hits.length === 0, hits.join('; '));
 
-  // the old client-only layout had rsh.mjs / vt.mjs at the repo root; they must stay gone
+  // the root rsh.mjs / vt.mjs must stay thin shims into client/ (they keep
+  // installs made from the old client-only layout working after a git pull),
+  // never stale copies of the real code
   const stale = [];
-  for (const name of ['rsh.mjs', 'vt.mjs']) {
+  for (const [name, target] of [['rsh.mjs', './client/rsh.mjs'], ['vt.mjs', './client/vt.mjs']]) {
     try {
       const res = await fetch(`https://raw.githubusercontent.com/chern744/rsh/main/${name}`, {
         headers: { 'User-Agent': 'rsh-leak-check' },
       });
-      if (res.ok) stale.push(`${name} is back at the repo root`);
-    } catch { /* unreachable counts as gone */ }
+      if (!res.ok) { stale.push(`${name}: HTTP ${res.status}`); continue; }
+      const text = await res.text();
+      if (!text.includes(target) || text.length > 400) stale.push(`${name} is not a shim into ${target}`);
+    } catch (err) {
+      stale.push(`${name}: ${err.message}`);
+    }
   }
-  check('no stale root rsh.mjs / vt.mjs', stale.length === 0, stale.join('; '));
+  check('root rsh.mjs / vt.mjs are shims into client/', stale.length === 0, stale.join('; '));
 }
 
 console.log(failures === 0 ? '\nno credentials leaked' : `\n${failures} leak check(s) failed`);
