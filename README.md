@@ -170,6 +170,13 @@ is lost, and a sliding keyboard (many quick resizes) is handled the same way.
 `--alt-screen` mode has no native scrollback, so there the console follows the
 terminal size as usual.
 
+**Zooming and rotation are safe too.** Pinching to zoom changes the number of
+columns (as does rotating the phone). The client re-wraps its screen model the
+same way the laptop console does — soft-wrapped rows are joined and split at
+the new width, hard line breaks stay — then rebuilds the terminal's scrollback
+from the model, so a long line is never cut off: it is re-wrapped, in one
+piece, at whatever width the screen has now.
+
 There is also a key-driven viewer, handy with `--alt-screen` or terminals with
 no scrollback: `Ctrl+Up` / `Ctrl+Down` (line), `Ctrl+PgUp` / `Ctrl+PgDn` (page);
 inside it `k`/`j`/arrows, `b`/space, `g`/`G`, `q`/`Esc`/`Ctrl+C`. The bottom
@@ -307,7 +314,10 @@ viewer (`test/tty-scroll-test.py`) and the soft keyboard — open, close,
 animated, typing and output while open — against a model of Termux's screen
 (`test/tty-resize-test.py`). `test/tunnel-test.mjs` and
 `test/e2e-tunnel-client.mjs` require this laptop's bridge + tunnel and its
-`config/security_token.txt`; they fail cleanly when it is not running.
+`config/security_token.txt`; they fail cleanly when it is not running. The
+resize and zoom tests play Termux's screen in `test/termux_model.py`, which
+mirrors Termux's `TerminalBuffer.resize()` (blank-skip shifts, transcript
+pull-back on grow, re-wrap on width change).
 
 ## How it works (protocol v3)
 
@@ -362,9 +372,13 @@ ends up where the console says.
   * closing the keyboard lets Termux pull rows back out of its scrollback into
     the screen; the client follows that (same arithmetic), so the transcript
     never duplicates or loses a line;
-  * a width change (rotation), or a terminal that grew taller than the console
-    ever was, resizes the console (`{"type":"resize"}`) and repaints the
-    window;
+  * a width change (pinch-to-zoom, rotation) re-wraps the model exactly like
+    the console does (`vt.reflow`: soft-wrapped rows joined and re-split, the
+    cursor keeps its place in the text), resizes the console
+    (`{"type":"resize"}`), and rebuilds the terminal's scrollback from the
+    model (`ESC[3J` + the transcript) because the terminal re-wrapped its own
+    copy differently; a terminal that grew taller than the console ever was
+    resizes the console and repaints the window;
   * the scroll viewer works on the same buffer with the keyboard open;
 * on exit the terminal is left on a clean line with the cursor visible and SGR
   reset (`--alt-screen` additionally resets `ESC[?2004l`, `ESC[?1004l`,

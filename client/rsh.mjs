@@ -17,7 +17,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { VirtualScreen } from './vt.mjs';
 
-const VERSION = '1.4.2';
+const VERSION = '1.4.3';
 const PROTOCOL = 3;
 const DEFAULT_URL = process.env.RSH_URL || 'wss://rsh.proksycloud.stream';
 const DEFAULT_SESSION = 'main';
@@ -501,6 +501,7 @@ async function runInteractive(cfg, opts) {
   let handled = 0;
   let consoleRows = Math.max(24, process.stdout.rows || 24);   // height of the remote console
   let lastRows = process.stdout.rows || 24;                    // last terminal height seen
+  let staleHistory = false;      // width changed: the terminal reflowed its own scrollback
   let paintTimer = null;
   let scrolling = false;         // key-driven view (Ctrl+Up), works with or without alt screen
   let scrollOffset = 0;
@@ -522,9 +523,28 @@ async function runInteractive(cfg, opts) {
     return out;
   };
 
+  /**
+   * The terminal width changed (rotation, pinch-to-zoom): the terminal
+   * re-wrapped its own buffer, so its scrollback no longer matches ours.
+   * Empty it (ESC[3J) and rebuild it from the model: the lines that scroll
+   * off the screen while writing become its history again.
+   */
+  const rebuild = () => {
+    const h = viewRows();
+    const cols = termCols();
+    const start = vt.windowStart(h);
+    let out = '\x1b[0m\x1b[3J\x1b[H\x1b[2J';
+    out += drawLines(0, start + h, cols);
+    out += vt.windowCursor(start, h, cols);
+    handled = start;
+    staleHistory = false;
+    process.stdout.write(out);
+  };
+
   /** Push newly scrolled-off lines into the terminal history and repaint the view. */
   const paint = () => {
     if (!vt || scrolling) return;
+    if (staleHistory) { rebuild(); return; }
     const h = viewRows();
     const cols = termCols();
     const start = vt.windowStart(h);          // where the window should be now
@@ -555,6 +575,7 @@ async function runInteractive(cfg, opts) {
    */
   const resync = () => {
     if (!vt) return;
+    if (staleHistory) { rebuild(); return; }
     const h = viewRows();
     const cols = termCols();
     const start = vt.windowStart(h);
@@ -708,7 +729,9 @@ async function runInteractive(cfg, opts) {
     const hBefore = Math.max(1, Math.min(lastRows, vt.rows));
     const hAfter = Math.max(1, Math.min(rows, vt.rows));
     lastRows = rows;
-    if (!scrolling) {
+    const widthChanged = cols !== vt.cols;
+    const grow = rows > vt.rows;                     // phone taller than the console ever was
+    if (!scrolling && !widthChanged) {
       if (hAfter < hBefore) {
         let shift = hBefore - hAfter;
         const phoneCursor = vt.scrollback.length + vt.row - handled;   // cursor row on the phone
@@ -721,17 +744,16 @@ async function runInteractive(cfg, opts) {
         handled -= Math.min(hAfter - hBefore, Math.max(0, handled));
       }
     }
-    const widthChanged = cols !== vt.cols;
-    const grow = rows > vt.rows;                     // phone taller than the console ever was
     if (widthChanged || grow) {
-      vt.resize(cols, grow ? rows : vt.rows);
+      vt.resize(cols, grow ? rows : vt.rows);        // width change re-wraps the whole transcript
       consoleRows = vt.rows;
       sendResize(cols, consoleRows);
     }
+    if (widthChanged) staleHistory = true;           // its scrollback was re-wrapped: rebuild it
     if (scrolling) { drawScroll(); return; }
     // if Termux's own resize already put the window where it belongs, there is
     // nothing to send: the screen above the keyboard is correct as it is
-    if (grow || widthChanged || vt.windowStart(viewRows()) !== handled) schedulePaint();
+    if (staleHistory || grow || vt.windowStart(viewRows()) !== handled) schedulePaint();
   };
 
   const onStarted = (msg) => {
@@ -751,6 +773,7 @@ async function runInteractive(cfg, opts) {
       : null;
     handled = 0;
     lastRows = termRows();
+    staleHistory = false;
     scrolling = false;
     scrollOffset = 0;
     newWhileScrolled = false;

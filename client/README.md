@@ -174,6 +174,16 @@ scrollback, so swiping up still has them, and closing the keyboard shows them
 again. Nothing is re-sent, nothing is lost, and a sliding keyboard (many quick
 resizes) is handled the same way.
 
+### Zooming and rotation
+
+Pinching to zoom changes the number of columns (rotating the phone does too).
+`rsh` re-wraps its copy of the console the same way the laptop console does —
+rows that were soft-wrapped are joined and split at the new width, hard line
+breaks stay — and rebuilds the terminal's scrollback from that, so long lines
+are **re-wrapped, not cut off**, the prompt stays where it was, and the output
+you had before is still there to swipe through after the zoom. Works with the
+soft keyboard open as well.
+
 `--alt-screen` draws on the alternate screen instead (no native scrollback,
 only the viewer scrolls; there the console does follow the terminal size).
 `--scrollback <n>` sets how many lines the viewer keeps (default 2000);

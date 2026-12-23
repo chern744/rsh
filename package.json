@@ -1,6 +1,6 @@
 {
   "name": "rsh-server",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "private": true,
   "description": "rsh - your laptop's PowerShell in Termux: the laptop bridge (WebSocket -> ConPTY) plus the phone client in client/",
   "license": "MIT",
@@ -12,7 +12,7 @@
     "setup": "node scripts/setup-cloudflare.js",
     "publish": "node scripts/publish.js",
     "test": "node test/vt-test.mjs && node test/protocol-test.mjs && node test/session-test.mjs && node test/jobs-test.mjs && node test/reconnect-test.mjs && node test/client-test.mjs && node test/inline-history-test.mjs && node test/tunnel-test.mjs && node test/e2e-tunnel-client.mjs && node test/secrets-test.mjs",
-    "test:tty": "python test/tty-client-test.py && python test/tty-scroll-test.py && python test/tty-resize-test.py"
+    "test:tty": "python test/tty-client-test.py && python test/tty-scroll-test.py && python test/tty-resize-test.py && python test/tty-zoom-test.py"
   },
   "dependencies": {
     "ws": "^8.23.4"

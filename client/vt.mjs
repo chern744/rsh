@@ -92,20 +92,106 @@ export class VirtualScreen {
     const c = Math.max(20, cols | 0);
     const r = Math.max(5, rows | 0);
     if (c === this.cols && r === this.rows) return;
-    const old = this.screen;
-    const grid = this.blankGrid(c, r);
-    for (let i = 0; i < Math.min(old.length, r); i += 1) {
-      const src = old[i];
-      const dst = grid[i];
-      for (let x = 0; x < Math.min(src.length, c); x += 1) dst[x] = src[x];
+    if (c === this.cols) {
+      // same width: copy the rows that still fit (what the console does when
+      // only the height changes)
+      const old = this.screen;
+      const grid = this.blankGrid(c, r);
+      for (let i = 0; i < Math.min(old.length, r); i += 1) {
+        const src = old[i];
+        const dst = grid[i];
+        for (let x = 0; x < Math.min(src.length, c); x += 1) dst[x] = src[x];
+        if (src.wrapped) dst.wrapped = true;
+      }
+      this.rows = r;
+      this.screen = grid;
+      this.scrollTop = 0;
+      this.scrollBottom = r - 1;
+      this.row = Math.min(this.row, r - 1);
+      this.col = Math.min(this.col, c - 1);
+      this.wrapPending = false;
+      return;
     }
-    this.cols = c;
-    this.rows = r;
-    this.screen = grid;
+    this.reflow(c, r);
+  }
+
+  /**
+   * Width change (rotation, pinch-to-zoom): re-wrap the transcript the way the
+   * console and the terminal do. Soft-wrapped rows are joined back into their
+   * logical line and split at the new width; hard line breaks stay. Nothing
+   * is cut off: rows that no longer fit scroll into the scrollback, and the
+   * cursor keeps its place in the text.
+   */
+  reflow(cols, rows) {
+    const oldCols = this.cols;
+    const oldScroll = this.scrollback;
+    const oldScreen = this.screen;
+    const all = oldScroll.concat(oldScreen);
+    const cursorIdx = oldScroll.length + this.row;            // transcript row holding the cursor
+    const cursorOffsetInRow = Math.min(oldCols, this.col + (this.wrapPending ? 1 : 0));
+    const isBlank = (cell) => !cell || !cell.ch || cell.ch === ' ';
+
+    const out = [];                                           // reflowed rows
+    let cur = null;
+    const startLine = () => { cur = { cells: new Array(cols).fill(BLANK), len: 0, wrapped: false }; out.push(cur); return cur; };
+    const emit = (cell) => {
+      if (cur.len >= cols) { cur.wrapped = true; startLine(); }
+      const pos = { row: out.length - 1, col: cur.len };
+      cur.cells[cur.len] = cell;
+      cur.len += 1;
+      return pos;
+    };
+    let cursorPos = null;
+    let i = 0;
+    while (i < all.length) {
+      const startIdx = i;
+      const cells = [];
+      let cursorOffset = -1;
+      for (;;) {
+        const line = all[i];
+        let take = line ? Math.min(oldCols, line.length) : 0;
+        if (i === cursorIdx) {
+          cursorOffset = cells.length + cursorOffsetInRow;
+          // the cursor row: keep the text and the cells up to the cursor,
+          // drop the blank tail the grid pads with
+          let end = take;
+          while (end > 0 && isBlank(line[end - 1])) end -= 1;
+          take = Math.max(end, cursorOffsetInRow);
+        } else if (!line || !line.wrapped) {
+          while (take > 0 && isBlank(line[take - 1])) take -= 1;
+        }
+        for (let x = 0; x < take; x += 1) cells.push(line[x] || BLANK);
+        i += 1;
+        if (!line || !line.wrapped || i >= all.length) break;
+      }
+      // empty rows after the cursor are only the screen's padding
+      if (cursorOffset < 0 && startIdx > cursorIdx && cells.every(isBlank)) continue;
+      startLine();
+      for (let k = 0; k < cells.length; k += 1) {
+        const pos = emit(cells[k]);
+        if (cursorOffset === k) cursorPos = pos;
+      }
+      if (cursorOffset === cells.length && cursorOffset >= 0) {
+        cursorPos = cur.len >= cols ? { row: out.length, col: 0 } : { row: out.length - 1, col: cur.len };
+      }
+    }
+    if (!out.length) startLine();
+    if (!cursorPos) cursorPos = { row: 0, col: 0 };
+
+    // the last `rows` lines are the screen, everything before is scrollback
+    const wanted = Math.max(out.length, cursorPos.row + 1, rows);
+    const lines = out.map((row) => { const l = row.cells; if (row.wrapped) l.wrapped = true; return l; });
+    while (lines.length < wanted) lines.push(this.blankLine(cols));        // padding below the content
+    const firstScreen = wanted - rows;
+    this.scrollback = lines.slice(0, firstScreen);
+    while (this.scrollback.length > this.scrollbackMax) this.scrollback.shift();
+    this.screen = lines.slice(firstScreen);
+    this.cols = cols;
+    this.rows = rows;
     this.scrollTop = 0;
-    this.scrollBottom = r - 1;
-    this.row = Math.min(this.row, r - 1);
-    this.col = Math.min(this.col, c - 1);
+    this.scrollBottom = rows - 1;
+    this.row = clamp(cursorPos.row - firstScreen, 0, rows - 1);
+    this.col = clamp(cursorPos.col, 0, cols - 1);
     this.wrapPending = false;
   }
 
@@ -237,6 +323,12 @@ export class VirtualScreen {
       return;
     }
 
+    // SGR and DECSC do not move the cursor: a wrap that is pending because the
+    // last column was just filled has to survive them (PSReadLine puts a
+    // colour change between the last cell and the character that wraps)
+    if (final === 'm') { this.sgrCommand(this.csi.params); return; }
+    if (final === 's') { this.saved = { row: this.row, col: this.col, attr: { ...this.attr }, sgr: this.sgr }; return; }
+
     switch (final) {
       case 'A': this.row = Math.max(this.scrollTop, this.row - this.params()[0]); break;
       case 'B': this.row = Math.min(this.scrollBottom, this.row + this.params()[0]); break;
@@ -304,6 +396,9 @@ export class VirtualScreen {
     }
 
     if (this.wrapPending || this.col + width > this.cols) {
+      // the text continues on the next row: remember that this row was
+      // soft-wrapped, so a width change can join and re-split it
+      if (this.screen[this.row]) this.screen[this.row].wrapped = true;
       this.col = 0;
       this.lineFeed();
     }
@@ -385,8 +480,8 @@ export class VirtualScreen {
 
   eraseLine(mode) {
     const line = this.screen[this.row];
-    if (mode === 0) { for (let i = this.col; i < this.cols; i += 1) line[i] = BLANK; }
-    else if (mode === 1) { for (let i = 0; i <= Math.min(this.col, this.cols - 1); i += 1) line[i] = BLANK; }
+    if (mode === 0) { for (let i = this.col; i < this.cols; i += 1) line[i] = BLANK; line.wrapped = false; }
+    else if (mode === 1) { for (let i = 0; i <= Math.min(this.col, this.cols - 1); i += 1) line[i] = BLANK; line.wrapped = false; }
     else if (mode === 2) { this.screen[this.row] = this.blankLine(this.cols); }
   }
 
