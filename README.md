@@ -160,13 +160,22 @@ inline on the normal screen (it keeps a local copy of the console and repaints
 the visible rows), and every line that scrolls off the top is pushed into
 Termux's own scrollback. New output keeps arriving while you read back.
 
+**The soft keyboard does not disturb the session.** Opening it only changes how
+much of the console *fits* on the screen: the console keeps its size on the
+laptop and the phone keeps showing its bottom rows, so the prompt stays right
+above the keyboard, the rows that no longer fit stay in Termux's scrollback,
+and closing the keyboard shows them again. Nothing is re-sent, nothing is lost,
+and a sliding keyboard (many quick resizes) is handled the same way.
+`--alt-screen` mode has no native scrollback, so there the console follows the
+terminal size as usual.
+
 There is also a key-driven viewer, handy with `--alt-screen` or terminals with
 no scrollback: `Ctrl+Up` / `Ctrl+Down` (line), `Ctrl+PgUp` / `Ctrl+PgDn` (page);
 inside it `k`/`j`/arrows, `b`/space, `g`/`G`, `q`/`Esc`/`Ctrl+C`. The bottom
 row shows `rsh scroll 12 lines up (38-60 of 97)`; new output is flagged
 `[new output below]`. `--scrollback <n>` (default 2000) sets the viewer buffer,
-`--no-scroll` disables the model, `--alt-screen` keeps the old full-screen
-drawing mode (no native scrollback).
+`--no-scroll` disables the history and the keys, `--alt-screen` keeps the old
+full-screen drawing mode (no native scrollback).
 
 ### Nothing dies with the connection
 
@@ -291,7 +300,11 @@ node test\secrets-test.mjs   # leak check: workspace, logs, public repo
 `npm test` covers the bridge locally (protocol/auth, persistent shells, jobs,
 reconnect through a cut proxy, client behaviour, the screen model, native
 scrollback into the terminal transcript) and then, if the tunnel is reachable,
-the live endpoint end-to-end. `test/tunnel-test.mjs` and
+the live endpoint end-to-end. `npm run test:tty` runs the client in a real
+pseudo console: terminal handling (`test/tty-client-test.py`), the `Ctrl+Up`
+viewer (`test/tty-scroll-test.py`) and the soft keyboard — open, close,
+animated, typing and output while open — against a model of Termux's screen
+(`test/tty-resize-test.py`). `test/tunnel-test.mjs` and
 `test/e2e-tunnel-client.mjs` require this laptop's bridge + tunnel and its
 `config/security_token.txt`; they fail cleanly when it is not running.
 
@@ -337,8 +350,15 @@ ends up where the console says.
 * no alternate screen by default → the phone's own scrollback works;
 * terminal *answers* (DA, cursor position, colour reports) are filtered out of
   stdin, so ConPTY's queries never get typed into PowerShell;
-* window resizes (`SIGWINCH`) are forwarded to the laptop console and the local
-  model is refitted;
+* the model is the console transcript (scrollback + screen) and the phone
+  terminal holds the same transcript; the phone shows the bottom `rows` of the
+  model, which is why the keyboard only changes the viewport:
+  * a height shrink sends nothing at all — Termux keeps the bottom rows and
+    moves the rest into its scrollback, exactly where the model kept them;
+  * a width change (rotation), or a terminal that grew taller than the console
+    ever was, resizes the console (`{"type":"resize"}`) and repaints the view
+    from the bottom-anchored window;
+  * the scroll viewer works on the same buffer with the keyboard open;
 * on exit the terminal is left on a clean line with the cursor visible and SGR
   reset (`--alt-screen` additionally resets `ESC[?2004l`, `ESC[?1004l`,
   `ESC[?1l` and leaves the alternate screen).

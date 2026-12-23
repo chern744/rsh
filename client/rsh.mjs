@@ -17,7 +17,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { VirtualScreen } from './vt.mjs';
 
-const VERSION = '1.4.0';
+const VERSION = '1.4.1';
 const PROTOCOL = 3;
 const DEFAULT_URL = process.env.RSH_URL || 'wss://rsh.proksycloud.stream';
 const DEFAULT_SESSION = 'main';
@@ -70,6 +70,12 @@ Scrolling:
                   g/G or Home/End - top/bottom   q / Esc / Ctrl+C - back to live
   (--alt-screen draws on the alternate screen instead; then only the viewer
    scrolls, because the terminal has no scrollback there)
+
+Soft keyboard:
+  Opening the keyboard only changes how much of the console fits on the
+  screen (the phone keeps showing the bottom rows, prompt included). The
+  console itself is not resized, so nothing scrolls away, nothing is lost and
+  closing the keyboard shows the hidden rows again.
 
 The security token is asked for at start. Press Enter to reuse the stored one.
 `;
@@ -455,13 +461,9 @@ async function runInteractive(cfg, opts) {
     if (bridge) bridge.sendBinary(new Uint8Array(buf));
   };
 
-  const sendResize = () => {
+  const sendResize = (cols = termCols(), rows = consoleRows) => {
     if (bridge) {
-      bridge.sendJson({
-        type: 'resize',
-        cols: process.stdout.columns || 80,
-        rows: process.stdout.rows || 24,
-      });
+      bridge.sendJson({ type: 'resize', cols, rows });
     }
   };
 
@@ -474,8 +476,22 @@ async function runInteractive(cfg, opts) {
   // visible rows are rewritten in place, while lines that scroll off the top
   // are pushed into the terminal's own scrollback. That is what makes the
   // phone's native swipe-scrolling work.
+  //
+  // The model is the console transcript T = vt.scrollback ++ vt.screen, and
+  // the phone's terminal (Termux) keeps the same transcript in its scrollback
+  // plus screen. `tracked` is how long T was when the terminal last had all of
+  // it: everything beyond that is pushed with line feeds at the bottom row.
+  //
+  // The console height (`consoleRows`) is sticky in inline mode. Opening the
+  // soft keyboard only shrinks the *viewport* (the phone shows the bottom
+  // `termRows()` rows of the console), it never resizes the console: Termux
+  // keeps the bottom rows where the cursor is and moves the rest into its
+  // scrollback, which is exactly the hidden part of the screen model. So the
+  // prompt stays above the keyboard, nothing is lost, nothing is sent to the
+  // laptop, and closing the keyboard shows the hidden rows again by itself.
   let vt = null;
-  let painted = 0;               // scrollback lines already handed to the terminal
+  let tracked = 0;               // lines of the transcript (T) the terminal already has
+  let consoleRows = Math.max(24, process.stdout.rows || 24);   // height of the remote console
   let suppressHistory = false;   // re-attach: the transcript already has those lines
   let paintTimer = null;
   let scrolling = false;         // key-driven view (Ctrl+Up), works with or without alt screen
@@ -485,60 +501,68 @@ async function runInteractive(cfg, opts) {
   const termRows = () => process.stdout.rows || 24;
   const termCols = () => process.stdout.columns || 80;
 
-  /** Push newly scrolled-off lines into the terminal history and repaint the screen. */
+  /** Rows of the console the phone can show right now (bottom-anchored). */
+  const viewRows = () => Math.max(1, Math.min(termRows(), vt ? vt.rows : termRows()));
+
+  /** Push newly scrolled-off lines into the terminal history and repaint the view. */
   const paint = () => {
     if (!vt || scrolling) return;
-    const rows = termRows();
+    const rows = viewRows();
     const cols = termCols();
-    const scrollback = vt.scrollback;
-    const total = scrollback.length;
+    const total = vt.scrollback.length + vt.screen.length;
     if (suppressHistory) {
       // after a re-attach the bridge replays the console; those lines are
       // already in the terminal's transcript, so only the screen is drawn
-      painted = total;
-      process.stdout.write(vt.renderLive());
+      tracked = total;
+      process.stdout.write(vt.renderView(rows, cols));
       return;
     }
-    let k = total - painted;
-    if (k < 0) { painted = 0; k = total; }           // model was reset
+    if (total < tracked) tracked = 0;                // model was reset
+    const added = total - tracked;
     let out = '';
-    if (k > 0 && k <= rows) {
-      // the terminal screen mirrors the console, so k line feeds push exactly
-      // the k lines that just scrolled off into its scrollback
-      out += `\x1b[${rows};1H` + '\r\n'.repeat(k);
-      painted = total;
-      out += vt.renderLive();
-    } else if (k > rows) {
-      // a burst scrolled the whole screen away: clear (history is kept) and
-      // write everything from `painted` on - the surplus goes to scrollback
+    if (added > 0 && added <= rows) {
+      // the terminal screen mirrors the console, so `added` line feeds at the
+      // bottom row push exactly the lines that just scrolled off into history
+      out += `\x1b[${rows};1H` + '\r\n'.repeat(added);
+      out += vt.renderView(rows, cols);
+    } else if (added > rows) {
+      // a burst scrolled the whole screen away (or the console grew): clear
+      // (history is kept) and write the block from `added` lines back - the
+      // surplus scrolls into history
+      const lines = vt.scrollback.concat(vt.screen);
+      const start = Math.max(0, lines.length - (rows + added));
       out += '\x1b[0m\x1b[H\x1b[2J';
-      const block = scrollback.slice(painted).concat(vt.screen);
-      for (let i = 0; i < block.length; i += 1) {
-        out += vt.renderRow(block[i], cols);
-        if (i < block.length - 1) out += '\r\n';
+      for (let i = start; i < lines.length; i += 1) {
+        out += vt.renderRow(lines[i], cols);
+        if (i < lines.length - 1) out += '\r\n';
       }
-      painted = total;
-      out += vt.cursorTail(cols);
+      out += vt.viewCursor(rows, cols);
     } else {
-      out += vt.renderLive();                       // same rows as before: repaint in place
+      out += vt.renderView(rows, cols);              // same rows as before: repaint in place
     }
+    tracked = total;
     process.stdout.write(out);
   };
 
-  /** Repaint from scratch after the screen was taken over (scroll view, resize). */
-  const repaintAll = () => {
+  /**
+   * Rebuild the live view after the screen was taken over (the scroll viewer
+   * wrote all over it). Anything that arrived meanwhile is pushed into the
+   * terminal history first, then the viewport is drawn.
+   */
+  const resync = () => {
     if (!vt) return;
+    const rows = viewRows();
     const cols = termCols();
-    const scrollback = vt.scrollback;
-    if (painted > scrollback.length) painted = 0;
-    const block = scrollback.slice(painted).concat(vt.screen);
+    const lines = vt.scrollback.concat(vt.screen);
+    const added = suppressHistory ? 0 : Math.max(0, lines.length - tracked);
+    const start = Math.max(0, lines.length - (rows + added));
     let out = '\x1b[0m\x1b[H\x1b[2J';
-    for (let i = 0; i < block.length; i += 1) {
-      out += vt.renderRow(block[i], cols);
-      if (i < block.length - 1) out += '\r\n';
+    for (let i = start; i < lines.length; i += 1) {
+      out += vt.renderRow(lines[i], cols);
+      if (i < lines.length - 1) out += '\r\n';
     }
-    painted = scrollback.length;
-    out += vt.cursorTail(cols);
+    out += vt.viewCursor(rows, cols);
+    tracked = lines.length;
     process.stdout.write(out);
   };
 
@@ -565,7 +589,7 @@ async function runInteractive(cfg, opts) {
     newWhileScrolled = false;
     if (!vt) return;
     if (useAltScreen) process.stdout.write(vt.renderLive());
-    else repaintAll();                 // the scroll view took the screen over: rebuild it
+    else resync();                     // the scroll view took the screen over: rebuild it
   };
 
   const scrollAction = (name) => {
@@ -663,10 +687,35 @@ async function runInteractive(cfg, opts) {
   };
 
   const onResize = () => {
-    if (vt) vt.resize(termCols(), termRows());
-    sendResize();
+    const cols = termCols();
+    const rows = termRows();
+    if (useAltScreen) {
+      // alt screen: the console *is* the screen, so it follows every resize
+      if (vt) vt.resize(cols, rows);
+      sendResize(cols, rows);
+      if (scrolling) drawScroll();
+      else if (vt) process.stdout.write(vt.renderLive());
+      return;
+    }
+    // inline: the soft keyboard opening/closing only changes the viewport,
+    // never the console. A height shrink needs no bytes at all - Termux keeps
+    // the bottom rows (where the cursor is) and moves the rest into its
+    // scrollback, which is exactly where the screen model keeps them. Only a
+    // width change or a terminal taller than the console ever was resizes it.
+    let changed = false;
+    if (vt) {
+      const grow = rows > vt.rows;
+      if (cols !== vt.cols || grow) {
+        vt.resize(cols, grow ? rows : vt.rows);
+        consoleRows = vt.rows;
+        changed = true;
+      }
+    } else {
+      changed = true;
+    }
+    if (changed) sendResize(cols, vt ? consoleRows : Math.max(consoleRows, rows));
     if (scrolling) drawScroll();
-    else if (!useAltScreen) repaintAll();
+    else if (changed) schedulePaint();
   };
 
   const onStarted = (msg) => {
@@ -676,8 +725,15 @@ async function runInteractive(cfg, opts) {
     startInput();
     // the bridge (re)plays the console from the beginning after 'started', so
     // both the terminal and our screen model start from scratch
-    vt = opts.scroll ? new VirtualScreen(termCols(), termRows(), { scrollbackMax: opts.scrollback }) : null;
-    painted = 0;
+    if (!useAltScreen) consoleRows = Math.max(consoleRows, termRows());
+    // inline painting always needs the model (ConPTY positions are absolute);
+    // --no-scroll only drops its history and the viewer, --alt-screen without
+    // it draws the raw console bytes instead
+    vt = (useAltScreen ? opts.scroll : true)
+      ? new VirtualScreen(termCols(), useAltScreen ? termRows() : consoleRows,
+        { scrollbackMax: opts.scroll ? opts.scrollback : 0 })
+      : null;
+    tracked = vt && !useAltScreen ? vt.rows : 0;     // the screen rows are drawn, not pushed
     suppressHistory = everAttached && !useAltScreen;
     scrolling = false;
     scrollOffset = 0;
@@ -696,7 +752,7 @@ async function runInteractive(cfg, opts) {
       process.stderr.write(`\r\n\x1b[2m[rsh] the old shell is gone - started "${msg.session}"\x1b[0m\r\n`);
     }
     everAttached = true;
-    sendResize();
+    sendResize(termCols(), useAltScreen ? termRows() : consoleRows);
   };
 
   const onDisconnected = (info) => {
@@ -775,8 +831,8 @@ async function runInteractive(cfg, opts) {
     b.sendJson({
       type: 'shell',
       session: currentSession,
-      cols: process.stdout.columns || 80,
-      rows: process.stdout.rows || 24,
+      cols: termCols(),
+      rows: useAltScreen ? termRows() : consoleRows,
       shell: opts.shell,
     });
   };

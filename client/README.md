@@ -163,9 +163,19 @@ exactly as the laptop has it.
 Termux sends `Ctrl+Up`/`Ctrl+Down` as `ESC[1;5A` / `ESC[1;5B` — hold `CTRL` on
 the extra-keys row and tap ↑/↓.
 
+### Soft keyboard
+
+Opening the keyboard only changes how much of the console **fits** on the
+screen. The console itself keeps its size on the laptop, and the phone keeps
+showing the bottom rows — the prompt stays right above the keyboard. Rows that
+no longer fit stay in Termux's scrollback, so swiping up still has them, and
+closing the keyboard shows them again. Nothing is re-sent, nothing is lost, and
+a sliding keyboard (many quick resizes) is handled the same way.
+
 `--alt-screen` draws on the alternate screen instead (no native scrollback,
-only the viewer scrolls). `--scrollback <n>` sets how many lines the viewer
-keeps (default 2000); `--no-scroll` turns the model and the keys off.
+only the viewer scrolls; there the console does follow the terminal size).
+`--scrollback <n>` sets how many lines the viewer keeps (default 2000);
+`--no-scroll` turns the history and the keys off.
 
 ### Keys in the interactive session
 

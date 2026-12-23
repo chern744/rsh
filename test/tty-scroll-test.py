@@ -117,6 +117,9 @@ def main():
         pos = len(text())
         send('1..60 | ForEach-Object { Write-Output ("scrollline-" + $_.ToString().PadLeft(2, "0")) }\r')
         check('output printed', wait_for('scrollline-60', 25), repr(plain()[-200:]))
+        # the prompt is repainted right after the last output line; the reader
+        # thread may deliver it one chunk later, so wait for it before checking
+        wait_for('PS ', 8, pos)
         live = plain(text()[pos:])
         check('the prompt is back at the bottom', 'PS ' in live[-160:], repr(live[-160:]))
 

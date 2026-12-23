@@ -48,7 +48,7 @@ export class VirtualScreen {
   constructor(cols, rows, opts = {}) {
     this.cols = Math.max(20, cols | 0);
     this.rows = Math.max(5, rows | 0);
-    this.scrollbackMax = opts.scrollbackMax || 2000;
+    this.scrollbackMax = Number.isFinite(opts.scrollbackMax) ? opts.scrollbackMax : 2000;
     this.decoder = new TextDecoder('utf-8');
     this.reset();
   }
@@ -491,6 +491,38 @@ export class VirtualScreen {
       out += this.renderRow(this.screen[r]);
     }
     out += this.cursorTail();
+    return out;
+  }
+
+  /**
+   * Where the cursor goes when the terminal only shows the bottom `viewRows`
+   * rows of the screen (the soft keyboard hides the rest). The cursor is
+   * hidden if it is above the visible window.
+   */
+  viewCursor(viewRows = this.rows, cols = this.cols) {
+    const rows = Math.max(1, Math.min(this.rows, viewRows | 0));
+    const top = this.rows - rows;
+    const r = this.row - top;
+    if (r < 0 || r >= rows) return '\x1b[?25l';
+    return `\x1b[${r + 1};${Math.min(cols, this.col + 1)}H` +
+      (this.cursorVisible ? '\x1b[?25h' : '\x1b[?25l');
+  }
+
+  /**
+   * The live view as the phone sees it when only `viewRows` rows fit: a
+   * bottom-anchored window onto the screen (the top rows stay in the
+   * terminal's transcript, right above the viewport). Clears, draws, places
+   * the cursor; never writes more rows than fit, so it cannot scroll.
+   */
+  renderView(viewRows = this.rows, cols = this.cols) {
+    const rows = Math.max(1, Math.min(this.rows, viewRows | 0));
+    const top = this.rows - rows;
+    let out = '\x1b[0m\x1b[H\x1b[2J';
+    for (let i = 0; i < rows; i += 1) {
+      if (i > 0) out += '\r\n';
+      out += this.renderRow(this.screen[top + i], cols);
+    }
+    out += this.viewCursor(rows, cols);
     return out;
   }
 

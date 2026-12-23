@@ -131,6 +131,8 @@ def run(extra_args, alt_screen, label):
 def main():
     print('default (inline painting, native scrollback)')
     run([], False, 'inline')
+    print('with --no-scroll (inline painting, no history)')
+    run(['--no-scroll'], False, 'noscroll')
     print('with --alt-screen')
     run(['--alt-screen'], True, 'alt')
     print('\nall tty tests passed' if not failures else '\n%d failure(s): %s' % (len(failures), ', '.join(failures)))
