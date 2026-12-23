@@ -63,8 +63,15 @@ if (Test-Tracked $supPidFile) {
 # --- tunnel -----------------------------------------------------------------
 if (-not $NoTunnel) {
   $tunnelTokenFile = Join-Path $root 'config\tunnel-token.txt'
-  if (-not (Test-Path $tunnelTokenFile)) {
+  $haveToken = $false
+  if (Test-Path $tunnelTokenFile) {
+    $haveToken = [bool]([string](Get-Content $tunnelTokenFile -Raw -ErrorAction SilentlyContinue)).Trim()
+  }
+  if (-not $haveToken) {
     & $node (Join-Path $root 'scripts\fetch-tunnel-token.js')
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $tunnelTokenFile)) {
+      throw "no tunnel token: set CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID (see README) or paste the tunnel token into $tunnelTokenFile"
+    }
   }
   $cfPidFile = Join-Path $root 'run\cloudflared.pid'
   if (Test-Tracked $cfPidFile) {
@@ -82,6 +89,9 @@ if (-not $NoTunnel) {
 }
 
 Write-Host ''
-Write-Host 'endpoint : wss://rsh.proksycloud.stream'
-Write-Host 'local    : ws://127.0.0.1:8690'
+if ($env:RSH_HOSTNAME) { Write-Host "endpoint : wss://$($env:RSH_HOSTNAME)" }
+else { Write-Host 'endpoint : your Cloudflare hostname (phone: rsh -u wss://<host>)' }
+$port = if ($env:RSH_PORT) { $env:RSH_PORT } else { '8690' }
+Write-Host "local    : ws://127.0.0.1:$port"
 Write-Host "log      : $(Join-Path $root 'logs\bridge.log')"
+Write-Host "token    : $(Join-Path $root 'config\security_token.txt')"

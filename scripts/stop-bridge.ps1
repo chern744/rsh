@@ -21,9 +21,10 @@ function Stop-Tracked([string]$file, [string]$label) {
 }
 
 Stop-Tracked (Join-Path $root 'run\supervisor.pid') 'bridge'
-# also catch a server.js running without a supervisor
+# also catch a server.js started by hand from this folder (no supervisor pid)
+$serverPath = (Join-Path $root 'server\server.js').ToLowerInvariant()
 Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
-  Where-Object { $_.CommandLine -like '*Remote-Shell*server\server.js*' -or $_.CommandLine -like '*Remote-Shell*server\\server.js*' } |
+  Where-Object { $_.CommandLine -and $_.CommandLine.ToLowerInvariant().Contains($serverPath) } |
   ForEach-Object { & taskkill /PID $_.ProcessId /T /F | Out-Null; Write-Host "bridge : stopped stray server.js (pid $($_.ProcessId))" }
 
 if (-not $KeepTunnel) {

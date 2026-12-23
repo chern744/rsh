@@ -1,25 +1,35 @@
 # rsh — your laptop's PowerShell in Termux
 
-A remote shell into one specific Windows laptop, tunnelled through Cloudflare:
+A real Windows console on your laptop from your phone, tunnelled through
+Cloudflare (or straight over your LAN):
 
 ```
-Termux:  rsh   ->  wss://rsh.proksycloud.stream  ->  PowerShell on the laptop
+Termux:  rsh   ->  wss://<your-bridge>  ->  PowerShell on the laptop
 ```
 
 Nothing runs on the laptop until you type the **security token** — the endpoint
 is public, the token is not, and it never appears in this repo.
 
+This folder is the **phone client**. The laptop side (bridge + setup scripts)
+lives in [`server/`](../server/) and [`scripts/`](../scripts/) of the same repo;
+the [main README](../README.md) explains how to run your own bridge.
+
 ## Install (Termux)
 
 ```bash
-pkg update
 pkg install nodejs-lts git
 git clone https://github.com/chern744/rsh ~/rsh
 bash ~/rsh/install.sh
 ```
 
-`install.sh` puts a wrapper in `$PREFIX/bin/rsh` that runs `node` on `rsh.mjs`,
-so `cd ~/rsh && git pull` updates the command.
+(Or as one line: `pkg install -y nodejs-lts git && git clone --depth 1 https://github.com/chern744/rsh ~/rsh && bash ~/rsh/install.sh`)
+
+`install.sh` puts a wrapper in `$PREFIX/bin/rsh` that runs `node` on
+`client/rsh.mjs`, so `cd ~/rsh && git pull` updates the command.
+
+The default bridge is the author's (`wss://rsh.proksycloud.stream`). To use
+another one, pass `-u wss://your-host` (or `export RSH_URL=…`) — or skip this
+section and set up your own bridge from the [main README](../README.md).
 
 ## First run: the security token
 

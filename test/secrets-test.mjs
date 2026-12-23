@@ -78,7 +78,8 @@ console.log('logs');
 
 console.log('public repo chern744/rsh (raw.githubusercontent.com)');
 {
-  const files = ['README.md', 'install.sh', 'rsh.mjs', 'vt.mjs'];
+  // both ends of the project: phone client + laptop bridge + docs
+  const files = ['README.md', 'install.sh', 'client/README.md', 'client/rsh.mjs', 'client/vt.mjs', 'server/server.js', 'server/pty_host.py'];
   const hits = [];
   let fetched = 0;
   for (const name of files) {
@@ -95,6 +96,18 @@ console.log('public repo chern744/rsh (raw.githubusercontent.com)');
     }
   }
   check(`${fetched}/${files.length} public files fetched and clean`, hits.length === 0, hits.join('; '));
+
+  // the old client-only layout had rsh.mjs / vt.mjs at the repo root; they must stay gone
+  const stale = [];
+  for (const name of ['rsh.mjs', 'vt.mjs']) {
+    try {
+      const res = await fetch(`https://raw.githubusercontent.com/chern744/rsh/main/${name}`, {
+        headers: { 'User-Agent': 'rsh-leak-check' },
+      });
+      if (res.ok) stale.push(`${name} is back at the repo root`);
+    } catch { /* unreachable counts as gone */ }
+  }
+  check('no stale root rsh.mjs / vt.mjs', stale.length === 0, stale.join('; '));
 }
 
 console.log(failures === 0 ? '\nno credentials leaked' : `\n${failures} leak check(s) failed`);
