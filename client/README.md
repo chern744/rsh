@@ -166,11 +166,13 @@ the extra-keys row and tap ↑/↓.
 ### Soft keyboard
 
 Opening the keyboard only changes how much of the console **fits** on the
-screen. The console itself keeps its size on the laptop, and the phone keeps
-showing the bottom rows — the prompt stays right above the keyboard. Rows that
-no longer fit stay in Termux's scrollback, so swiping up still has them, and
-closing the keyboard shows them again. Nothing is re-sent, nothing is lost, and
-a sliding keyboard (many quick resizes) is handled the same way.
+screen. The console itself keeps its size on the laptop, and the phone shows
+the rows that end at the cursor line — so the prompt stays right above the
+keyboard, whether it is at the bottom of the console or (on a fresh shell)
+right below the banner at the top. Rows that no longer fit stay in Termux's
+scrollback, so swiping up still has them, and closing the keyboard shows them
+again. Nothing is re-sent, nothing is lost, and a sliding keyboard (many quick
+resizes) is handled the same way.
 
 `--alt-screen` draws on the alternate screen instead (no native scrollback,
 only the viewer scrolls; there the console does follow the terminal size).

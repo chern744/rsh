@@ -79,22 +79,36 @@ class Termux:
 
     # ---- keyboard / rotation --------------------------------------------
     def resize(self, rows):
+        """Termux's TerminalBuffer.resize(): the screen only shifts as far as it
+        must to keep the cursor visible; shrinking drops blank rows below the
+        cursor first, growing pulls rows back out of the scrollback (and pads
+        with blanks when there are none)."""
         if rows == self.rows:
             return
         if rows < self.rows:
-            drop = self.rows - rows
-            self.scrollback.extend(self.screen[:drop])
-            self.screen = self.screen[drop:]
-            self.r = max(0, self.r - drop)
+            shift = self.rows - rows
+            for i in range(self.rows - 1, 0, -1):
+                if shift == 0 or self.r >= i:
+                    break
+                if self.line_blank(i):
+                    shift -= 1
+            self.scrollback.extend(self.screen[:shift])
+            self.screen = self.screen[shift:]
+            self.r -= shift
+            if self.r < 0:
+                self.r, self.c = 0, 0
         else:
             grow = rows - self.rows
             take = min(grow, len(self.scrollback))
             moved = self.scrollback[len(self.scrollback) - take:] if take else []
             if take:
                 del self.scrollback[len(self.scrollback) - take:]
-            self.screen = [[] for _ in range(grow - take)] + moved + self.screen
-            self.r += grow
+            self.screen = moved + self.screen + [[] for _ in range(grow - take)]
+            self.r += take
         self.rows = rows
+
+    def line_blank(self, row):
+        return not ''.join(self.screen[row]).strip()
 
     # ---- ANSI ------------------------------------------------------------
     def feed(self, data):
@@ -259,6 +273,35 @@ def main():
         check('shell ready', wait('PS ', 35), repr(plain(raw())[-200:]))
         time.sleep(0.4)
         pump()
+
+        # A fresh console prints its banner at the top and the prompt right
+        # below it, with blank rows under the prompt. The keyboard opening must
+        # keep that prompt visible - the blank rows are what has to go.
+        fresh = term.screen_text()
+        check('fresh console: the prompt is on the phone screen', any('PS ' in l for l in fresh), repr(fresh[:6]))
+        check('fresh console: the prompt sits near the top', term.r < term.rows - 4, (term.r, term.rows))
+
+        print('  -- keyboard opens right after connecting (prompt near the top) --')
+        clears_before = term.clears
+        keyboard(12)
+        view = term.screen_text()
+        check('the prompt is still visible above the keyboard', any('PS ' in l for l in view), repr(view))
+        check('the cursor is on the prompt line', 'PS ' in view[term.r], (term.r, repr(view[term.r:term.r + 2])))
+        check('no screen thrash on a fresh console', term.clears - clears_before <= 0, term.clears - clears_before)
+        send('Write-Output ("early" + "-ok")\r')
+        check('typing works with the keyboard open', wait('early-ok', 20), repr(plain(raw()[-300:])))
+        time.sleep(0.4)
+        pump()
+        view = term.screen_text()
+        check('the output is visible', any('early-ok' in l for l in view), repr(view))
+        check('the prompt is back on screen', any('PS ' in l for l in view), repr(view[-3:]))
+        check('the cursor is on the prompt line', 'PS ' in view[term.r], (term.r, repr(view[term.r])))
+        keyboard(24)
+        view = term.screen_text()
+        check('keyboard closed: the prompt is visible', any('PS ' in l for l in view), repr(view[:20]))
+        check('keyboard closed: the cursor is on the prompt line', 'PS ' in view[term.r], (term.r, repr(view[term.r])))
+        check('the early output is still in the transcript once', term.count('early-ok') == 1, term.count('early-ok'))
+        check('the banner is still on screen', any('PowerShell' in l for l in view), repr(view[:3]))
 
         print('  -- output that fills the screen --')
         send('1..30 | ForEach-Object { Write-Output ("kline-" + $_.ToString().PadLeft(2, "0")) }\r')

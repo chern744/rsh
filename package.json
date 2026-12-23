@@ -1,6 +1,6 @@
 {
   "name": "rsh-server",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "private": true,
   "description": "rsh - your laptop's PowerShell in Termux: the laptop bridge (WebSocket -> ConPTY) plus the phone client in client/",
   "license": "MIT",

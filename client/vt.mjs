@@ -494,15 +494,44 @@ export class VirtualScreen {
     return out;
   }
 
-  /**
-   * Where the cursor goes when the terminal only shows the bottom `viewRows`
-   * rows of the screen (the soft keyboard hides the rest). The cursor is
-   * hidden if it is above the visible window.
-   */
-  viewCursor(viewRows = this.rows, cols = this.cols) {
-    const rows = Math.max(1, Math.min(this.rows, viewRows | 0));
-    const top = this.rows - rows;
-    const r = this.row - top;
+  // ---- viewport windows (the soft keyboard shrinks the visible rows) ------
+  //
+  // The console screen can be taller than the part of the terminal that is
+  // left above the soft keyboard. The phone then shows a window of
+  // `viewRows` lines that ends at the cursor line: on a fresh console the
+  // prompt sits right below the banner (top of the screen), and it has to
+  // stay visible, not the blank rows under it. Window positions are global
+  // line numbers (scrollback + screen), so the terminal's transcript and the
+  // window stay in step.
+
+  /** Global line shown on the first window row for a `viewRows`-row window. */
+  windowStart(viewRows = this.rows) {
+    const rows = clamp(Math.round(viewRows), 1, this.rows);
+    const cursor = this.scrollback.length + this.row;
+    return clamp(cursor - rows + 1, 0, this.scrollback.length + this.screen.length - rows);
+  }
+
+  /** One line of the whole transcript (0 = oldest scrollback line). */
+  lineAt(index) {
+    const sb = this.scrollback.length;
+    return index < sb ? this.scrollback[index] : this.screen[index - sb];
+  }
+
+  /** True if transcript line `index` has no printable content. */
+  lineBlank(index) {
+    const line = this.lineAt(index);
+    if (!line) return true;
+    for (let i = 0; i < line.length; i += 1) {
+      const ch = line[i].ch;
+      if (ch && ch !== ' ') return false;
+    }
+    return true;
+  }
+
+  /** Cursor placement for a window whose first line is the global line `start`. */
+  windowCursor(start, viewRows = this.rows, cols = this.cols) {
+    const rows = clamp(Math.round(viewRows), 1, this.rows);
+    const r = this.scrollback.length + this.row - start;
     if (r < 0 || r >= rows) return '\x1b[?25l';
     return `\x1b[${r + 1};${Math.min(cols, this.col + 1)}H` +
       (this.cursorVisible ? '\x1b[?25h' : '\x1b[?25l');
@@ -510,19 +539,18 @@ export class VirtualScreen {
 
   /**
    * The live view as the phone sees it when only `viewRows` rows fit: a
-   * bottom-anchored window onto the screen (the top rows stay in the
-   * terminal's transcript, right above the viewport). Clears, draws, places
-   * the cursor; never writes more rows than fit, so it cannot scroll.
+   * window ending at the cursor line. Clears, draws, places the cursor; never
+   * writes more rows than fit, so it cannot scroll the terminal.
    */
   renderView(viewRows = this.rows, cols = this.cols) {
-    const rows = Math.max(1, Math.min(this.rows, viewRows | 0));
-    const top = this.rows - rows;
+    const rows = clamp(Math.round(viewRows), 1, this.rows);
+    const start = this.windowStart(rows);
     let out = '\x1b[0m\x1b[H\x1b[2J';
     for (let i = 0; i < rows; i += 1) {
       if (i > 0) out += '\r\n';
-      out += this.renderRow(this.screen[top + i], cols);
+      out += this.renderRow(this.lineAt(start + i), cols);
     }
-    out += this.viewCursor(rows, cols);
+    out += this.windowCursor(start, rows, cols);
     return out;
   }
 

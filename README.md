@@ -162,10 +162,11 @@ Termux's own scrollback. New output keeps arriving while you read back.
 
 **The soft keyboard does not disturb the session.** Opening it only changes how
 much of the console *fits* on the screen: the console keeps its size on the
-laptop and the phone keeps showing its bottom rows, so the prompt stays right
-above the keyboard, the rows that no longer fit stay in Termux's scrollback,
-and closing the keyboard shows them again. Nothing is re-sent, nothing is lost,
-and a sliding keyboard (many quick resizes) is handled the same way.
+laptop and the phone shows the rows that end at the cursor line — which is
+where the prompt is, even on a fresh console where it sits right below the
+banner near the top. Termux moves the rows that no longer fit into its
+scrollback; closing the keyboard pulls them back. Nothing is re-sent, nothing
+is lost, and a sliding keyboard (many quick resizes) is handled the same way.
 `--alt-screen` mode has no native scrollback, so there the console follows the
 terminal size as usual.
 
@@ -351,13 +352,19 @@ ends up where the console says.
 * terminal *answers* (DA, cursor position, colour reports) are filtered out of
   stdin, so ConPTY's queries never get typed into PowerShell;
 * the model is the console transcript (scrollback + screen) and the phone
-  terminal holds the same transcript; the phone shows the bottom `rows` of the
-  model, which is why the keyboard only changes the viewport:
-  * a height shrink sends nothing at all — Termux keeps the bottom rows and
-    moves the rest into its scrollback, exactly where the model kept them;
+  terminal holds the same transcript; the phone screen shows a window of
+  `rows` lines that ends at the cursor line, which is why the keyboard only
+  changes the window and never the console:
+  * a height shrink sends nothing at all — Termux shifts its screen just far
+    enough to keep the cursor visible (blank rows below the cursor go first),
+    which is exactly the window the model computes, and the rows that leave
+    the top land in its scrollback;
+  * closing the keyboard lets Termux pull rows back out of its scrollback into
+    the screen; the client follows that (same arithmetic), so the transcript
+    never duplicates or loses a line;
   * a width change (rotation), or a terminal that grew taller than the console
-    ever was, resizes the console (`{"type":"resize"}`) and repaints the view
-    from the bottom-anchored window;
+    ever was, resizes the console (`{"type":"resize"}`) and repaints the
+    window;
   * the scroll viewer works on the same buffer with the keyboard open;
 * on exit the terminal is left on a clean line with the cursor visible and SGR
   reset (`--alt-screen` additionally resets `ESC[?2004l`, `ESC[?1004l`,
