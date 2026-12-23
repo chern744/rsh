@@ -219,6 +219,8 @@ Exit codes come back, so `rsh npm test && echo ok` works in Termux.
 | `too many wrong tokens` | 5 failed attempts from this address | wait 10 minutes |
 | `the laptop is busy` | 8 sessions open | `rsh --sessions`, then `rsh --kill-session <name>` |
 | `the laptop bridge is older (protocol N)` | bridge not restarted after an update | restart it on the laptop |
+| `the console host could not start (…)` | the bridge could not launch its Python / pywinpty on the laptop | run `npm run doctor` there (or set `RSH_PYTHON`); the reason is in the message and in `logs\bridge.log` |
+| `the laptop did not open a shell …` | the bridge accepted the request but no console ever started | check `logs\bridge.log` on the laptop right after the `shell …: starting` line |
 | `giving up after N tries` | the link stayed down for ~10 minutes of retrying | start `rsh` again when you are back online |
 | `this Node has no WebSocket` | Node older than 22 | `pkg install nodejs-lts` |
 | `rsh: command not found` | not installed | `bash ~/rsh/install.sh` |

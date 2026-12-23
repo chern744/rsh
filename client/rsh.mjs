@@ -17,7 +17,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { VirtualScreen } from './vt.mjs';
 
-const VERSION = '1.4.3';
+const VERSION = '1.4.4';
 const PROTOCOL = 3;
 const DEFAULT_URL = process.env.RSH_URL || 'wss://rsh.proksycloud.stream';
 const DEFAULT_SESSION = 'main';
@@ -886,7 +886,7 @@ async function runInteractive(cfg, opts) {
 
   setTimeout(() => {
     if (!attached && !finished && !reconnectTimer) {
-      process.stderr.write('rsh: the laptop did not open a shell (bridge version mismatch?)\n');
+      process.stderr.write('rsh: the laptop did not open a shell - check logs\\bridge.log on the laptop (or run: npm run doctor)\n');
       quit(1);
     }
   }, 30_000).unref();

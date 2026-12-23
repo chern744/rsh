@@ -66,7 +66,9 @@ That's it. `rsh ls` runs one command, `rsh --help` lists everything, and
 Prerequisites:
 
 * [Node.js 22+](https://nodejs.org) — `node -v`
-* Python 3.9+ with **pywinpty** — `py -m pip install pywinpty`
+* Python 3.9+ with **pywinpty** — `py -m pip install pywinpty` (the default
+  python.org install works; it does not have to be on `PATH` — the bridge finds
+  it, or set `RSH_PYTHON`)
 * Optional: [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)
   if you want to reach it from outside your network
 
@@ -227,7 +229,7 @@ Everything has a sane default; set these only if you need to.
 | `RSH_HISTORY_BYTES` | `524288` | console replay buffer |
 | `RSH_RESULT_TTL_MS` | `900000` | how long finished jobs are kept |
 | `RSH_SHELL` | `powershell.exe` | default interactive shell |
-| `RSH_PYTHON` | `python` | interpreter that has `pywinpty` |
+| `RSH_PYTHON` | auto-detected | interpreter for `pty_host.py` (needs `pywinpty`); when unset the bridge tries `python`, `python3`, `py -3`, then `C:\Python3*`, `%LOCALAPPDATA%\Programs\Python\Python3*`, Program Files |
 
 **Scripts**
 
@@ -261,6 +263,8 @@ Everything has a sane default; set these only if you need to.
 | `invalid security token` | stored token is not the laptop's | `rsh --login` with the token from `config\security_token.txt` |
 | `cannot reach wss://…` | no connection to Cloudflare, or the bridge is down | interactive shell retries by itself; on the laptop run `scripts\start-bridge.ps1` |
 | `the laptop did not answer in time` | tunnel up, bridge not listening | same as above; log: `logs\bridge.log` |
+| `the console host could not start (…)` | the bridge could not launch its Python / pywinpty, or `pty_host.py` died at startup | run `npm run doctor` on the laptop; it names the interpreter it finds. Fix the Python install, or set `RSH_PYTHON` to a Python that has pywinpty |
+| `the laptop did not open a shell …` | the bridge accepted the request but no console ever started (and it said nothing) | look at `logs\bridge.log` on the laptop: the line right after `shell …: starting` says why (`pty_host … stderr`, `failed: …`) |
 | `too many wrong tokens` | 5 failed attempts from your address | wait 10 minutes |
 | `the laptop is busy` | 8 sessions open | `rsh --sessions`, then `rsh --kill-session <name>` |
 | `the laptop bridge is older (protocol N)` | bridge not restarted after update | restart it on the laptop |
@@ -270,9 +274,12 @@ Everything has a sane default; set these only if you need to.
 | bridge exits at once / no console | pywinpty missing | `py -m pip install pywinpty`, then `npm run doctor` |
 | tunnel not connecting | missing/expired tunnel token | re-run `scripts\start-bridge.ps1` with `CLOUDFLARE_API_TOKEN`, or paste the token in `config\tunnel-token.txt`; log: `logs\cloudflared.log` |
 
-`npm run doctor` on the laptop checks Node, `ws`, Python + pywinpty,
-`cloudflared`, the security token, the tunnel token and whether the bridge is
-listening — each with the exact command to fix it.
+`npm run doctor` on the laptop checks Node, `ws`, Python + pywinpty (it scans
+`RSH_PYTHON`, `python`, `py` and the usual install folders, so it also works
+when Python is not on PATH), `cloudflared`, the security token, the tunnel
+token and whether the bridge is listening — each with the exact command to fix
+it. The bridge resolves its Python the same way at startup and logs which one
+it picked: `console host python: …` in `logs\bridge.log`.
 
 ## Repository layout
 

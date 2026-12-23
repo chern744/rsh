@@ -50,7 +50,7 @@ const fs = require('fs');
 const net = require('net');
 const os = require('os');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const { WebSocketServer } = require('ws');
 
 const VERSION = '1.2.0';
@@ -74,7 +74,53 @@ const HISTORY_MAX = Number(process.env.RSH_HISTORY_BYTES || 512 * 1024);
 const RESULT_TTL_MS = Number(process.env.RSH_RESULT_TTL_MS || 15 * 60_000);
 const HEARTBEAT_MS = 25_000;
 const DEFAULT_SHELL = process.env.RSH_SHELL || 'powershell.exe';
-const PYTHON = process.env.RSH_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+// The console host (pty_host.py) needs a Python with pywinpty. The service's
+// own environment may not have a usable `python` on PATH (a machine where the
+// only entry is the Microsoft Store alias, or a Python installed without PATH
+// changes) - so resolve it once: RSH_PYTHON if set, then the usual names, then
+// the usual install directories.
+let pythonSpec;
+function resolvePython() {
+  if (pythonSpec !== undefined) return pythonSpec;
+  pythonSpec = null;
+  if (process.env.RSH_PYTHON) {
+    pythonSpec = { cmd: process.env.RSH_PYTHON, args: [], name: process.env.RSH_PYTHON };
+    return pythonSpec;
+  }
+  const candidates = [];
+  if (process.platform === 'win32') {
+    candidates.push({ cmd: 'python', args: [] }, { cmd: 'python3', args: [] }, { cmd: 'py', args: ['-3'] });
+    const roots = ['C:\\'];
+    if (process.env.LOCALAPPDATA) roots.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'Python'));
+    if (process.env.ProgramFiles) roots.push(process.env.ProgramFiles);
+    if (process.env['ProgramFiles(x86)']) roots.push(process.env['ProgramFiles(x86)']);
+    for (const root of roots) {
+      let names = [];
+      try { names = fs.readdirSync(root); } catch { continue; }
+      for (const name of names.filter((n) => /^python3/i.test(n)).sort().reverse()) {
+        if (/\.exe$/i.test(name)) {
+          const exe = path.join(root, name);
+          if (fs.existsSync(exe)) candidates.push({ cmd: exe, args: [] });
+        } else {
+          const exe = path.join(root, name, 'python.exe');
+          if (fs.existsSync(exe)) candidates.push({ cmd: exe, args: [] });
+        }
+      }
+    }
+  } else {
+    candidates.push({ cmd: 'python3', args: [] }, { cmd: 'python', args: [] });
+  }
+  for (const c of candidates) {
+    try {
+      const res = spawnSync(c.cmd, [...c.args, '-c', 'import winpty'], { stdio: 'ignore', timeout: 8000, windowsHide: true });
+      if (res.status === 0) {
+        pythonSpec = { cmd: c.cmd, args: c.args, name: [c.cmd, ...c.args].join(' ') };
+        return pythonSpec;
+      }
+    } catch { /* try the next one */ }
+  }
+  return null;
+}
 
 // --------------------------------------------------------------------------
 // logging (never log secrets)
@@ -232,6 +278,9 @@ class Shell {
     this.cols = 120;
     this.rows = 30;
     this.cwd = os.homedir();
+    this.pending = null;        // sink of the client that asked for this shell (before 'started')
+    this.started = false;       // the console host has connected
+    this.hostError = '';        // last stderr line of pty_host.py, for start failures
     this.createdAt = Date.now();
     this.lastAttachedAt = Date.now();
     this.lastDetachedAt = 0;
@@ -289,9 +338,15 @@ class Shell {
     await new Promise((resolve) => this.server.listen(0, '127.0.0.1', resolve));
     const port = this.server.address().port;
 
+    const py = resolvePython();
+    if (!py) {
+      this.fail('no Python with pywinpty found for the console host - run "npm run doctor" on the laptop, or set RSH_PYTHON');
+      return false;
+    }
     this.child = spawn(
-      PYTHON,
+      py.cmd,
       [
+        ...py.args,
         path.join(__dirname, 'pty_host.py'),
         '--port', String(port),
         '--shell', this.shellExe,
@@ -303,9 +358,23 @@ class Shell {
     );
 
     this.child.stdout.on('data', (d) => log(`pty_host[${this.name}] stdout:`, d.toString().trim()));
-    this.child.stderr.on('data', (d) => log(`pty_host[${this.name}] stderr:`, d.toString().trim()));
+    this.child.stderr.on('data', (d) => {
+      const text = d.toString().trim();
+      this.hostError = text || this.hostError;
+      log(`pty_host[${this.name}] stderr:`, text);
+    });
+    this.child.on('error', (err) => {
+      this.hostError = err.message;
+      log(`shell ${this.name}: pty_host spawn failed: ${err.message}`);
+    });
     this.child.on('exit', (code) => {
       log(`shell ${this.name}: pty_host exited (${code})`);
+      if (this.pending && !this.started) {
+        // never got going: tell the client that asked for it why
+        const why = this.hostError ? this.hostError.replace(/\s+/g, ' ') : `exit code ${code}`;
+        this.fail(`the console host could not start (${why})`);
+        return;
+      }
       this.announceExit(code);
       this.teardown();
     });
@@ -318,12 +387,15 @@ class Shell {
         resolve(true);
       });
       this.child.once('exit', () => { clearTimeout(timer); resolve(false); });
+      this.child.once('error', () => { clearTimeout(timer); resolve(false); });
     });
 
     if (!connected) {
-      this.fail('console host did not connect');
+      const why = this.hostError ? this.hostError.replace(/\s+/g, ' ') : 'it did not connect';
+      if (!this.torn) this.fail(`the console host could not start (${why})`);
       return false;
     }
+    this.started = true;
     return true;
   }
 
@@ -445,8 +517,17 @@ class Shell {
   }
 
   fail(message) {
-    if (this.attached) this.sink.json({ type: 'error', message });
-    this.announceExit(1);
+    log(`shell ${this.name}: failed: ${message}`);
+    // the client that asked for this shell may not be "attached" yet (that only
+    // happens after 'started'), but it still needs to hear why it failed
+    const sink = this.attached ? this.sink : this.pending;
+    this.pending = null;
+    if (sink) {
+      sink.json({ type: 'error', message });
+      sink.json({ type: 'exit', code: 1 });
+    }
+    this.announcedExit = true;
+    shells.delete(this.name);
     this.teardown();
   }
 
@@ -740,11 +821,12 @@ wss.on('connection', (ws, req) => {
         }
         const fresh = new Shell(name, typeof msg.shell === 'string' && msg.shell.trim() ? msg.shell.trim() : DEFAULT_SHELL);
         shells.set(name, fresh);
+        fresh.pending = sink;
         myShell = fresh;
         log(`shell ${name}: starting (${fresh.shellExe}) from ${ip}`);
         fresh.start(msg.cols, msg.rows, msg.cwd)
           .then((ok) => {
-            if (!ok) return;
+            if (!ok) { if (myShell === fresh) myShell = null; return; }   // fail() already told the client why
             log(`shell ${name}: started (pid ${fresh.child.pid})`);
             if (myShell === fresh && !fresh.torn) {
               // attach() repaints the console, which also delivers the banner
@@ -861,6 +943,8 @@ heartbeat.unref();
 
 httpServer.listen(PORT, HOST, () => {
   log(`rsh bridge ${VERSION} (protocol ${PROTOCOL}) listening on ws://${HOST}:${PORT} for ${safeUser()}@${os.hostname()} (idle reaping ${Math.round(IDLE_MS / 1000)}s)`);
+  const py = resolvePython();
+  log(py ? `console host python: ${py.name}` : 'console host python: NONE FOUND with pywinpty - run "npm run doctor" (or set RSH_PYTHON)');
 });
 
 function shutdown(signal) {

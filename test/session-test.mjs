@@ -225,6 +225,38 @@ try {
   }
   bridge.kill();
   await sleep(300);
+
+  console.log('7. a console that cannot start says why (no silent 30 s hang)');
+  const PORT3 = 8697;
+  const bad = spawn(process.execPath, [path.join(root, 'server', 'server.js')], {
+    env: { ...process.env, RSH_PORT: String(PORT3), RSH_TOKEN: TOKEN, RSH_PYTHON: path.join(root, 'no-such-python.exe') },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  const url3 = `ws://127.0.0.1:${PORT3}`;
+  let up3 = false;
+  for (let i = 0; i < 40 && !up3; i += 1) {
+    await sleep(250);
+    try { const probe = await dial(url3); await probe.wait((e) => e.type === 'ready', 5000); probe.close(); up3 = true; } catch { /* retry */ }
+  }
+  check('test bridge came up', up3);
+  if (up3) {
+    const b = await dial(url3);
+    await b.wait((e) => e.type === 'ready', 15000);
+    const t0 = Date.now();
+    b.send({ type: 'shell', session: 'broken', cols: 80, rows: 24 });
+    let told = null;
+    try {
+      told = await b.wait((e) => e.type === 'error' || e.type === 'exit', 8000);
+    } catch { /* reported below */ }
+    const ms = Date.now() - t0;
+    check('the client is told at once (no hang)', Boolean(told) && ms < 6000, `${ms} ms ${JSON.stringify(told)}`);
+    check('and the reason is in the message', Boolean(told && /could not start/.test(told.message || (told.type === 'exit' ? 'exit' : ''))),
+      JSON.stringify(told));
+    b.close();
+  }
+  bad.kill();
+  await sleep(300);
 } catch (err) {
   failures += 1;
   console.log(`  FAIL unexpected: ${err.message}`);

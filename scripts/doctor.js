@@ -49,25 +49,50 @@ try {
 }
 
 // --- Python + pywinpty -----------------------------------------------------
-function tryPython(exe) {
-  const res = spawnSync(exe, ['-c', 'import winpty, sys; print(sys.version.split()[0])'], { encoding: 'utf8' });
+// The bridge looks for a working interpreter itself (RSH_PYTHON, python, py,
+// then the usual install folders), so check the same candidates here.
+function tryPython(exe, args = []) {
+  const res = spawnSync(exe, [...args, '-c', 'import winpty, sys; print(sys.version.split()[0])'], { encoding: 'utf8' });
   return res.status === 0 ? (res.stdout || '').trim() : null;
 }
-{
-  let exe = PYTHON;
-  let ver = tryPython(exe);
-  if (ver === null && process.platform === 'win32' && !process.env.RSH_PYTHON) {
-    const alt = tryPython('py');
-    if (alt !== null) {
-      warn(`Python + pywinpty are only available as "py" (Python ${alt}), not "${PYTHON}"`,
-        'set RSH_PYTHON=py before starting the bridge (or add python.exe to PATH)');
-      exe = 'py'; ver = alt;
+function pythonCandidates() {
+  const list = [];
+  if (process.env.RSH_PYTHON) list.push({ exe: process.env.RSH_PYTHON, args: [] });
+  if (process.platform === 'win32') {
+    list.push({ exe: 'python', args: [] }, { exe: 'py', args: ['-3'] });
+    const roots = ['C:\\'];
+    if (process.env.LOCALAPPDATA) roots.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'Python'));
+    if (process.env.ProgramFiles) roots.push(process.env.ProgramFiles);
+    if (process.env['ProgramFiles(x86)']) roots.push(process.env['ProgramFiles(x86)']);
+    for (const root of roots) {
+      let names = [];
+      try { names = fs.readdirSync(root); } catch { continue; }
+      for (const name of names.filter((n) => /^python3/i.test(n)).sort().reverse()) {
+        const exe = /\.exe$/i.test(name) ? path.join(root, name) : path.join(root, name, 'python.exe');
+        if (fs.existsSync(exe)) list.push({ exe, args: [] });
+      }
     }
+  } else {
+    list.push({ exe: 'python3', args: [] }, { exe: 'python', args: [] });
   }
-  if (ver === null) {
-    bad(`Python + pywinpty (tried "${exe}")`,
-      `${exe === 'py' ? 'py' : 'py'} -m pip install pywinpty   (or set RSH_PYTHON to a Python that has it)`);
-  } else ok(`Python ${ver} with pywinpty (${exe})`);
+  return list;
+}
+{
+  let found = null;
+  const tried = [];
+  for (const c of pythonCandidates()) {
+    const label = [c.exe, ...c.args].join(' ');
+    const ver = tryPython(c.exe, c.args);
+    if (ver !== null) { found = { ...c, ver, label }; break; }
+    tried.push(label);
+  }
+  if (!found) {
+    bad(`Python + pywinpty (tried: ${tried.join(', ')})`,
+      'install Python 3 from python.org and run:  py -m pip install pywinpty   (or set RSH_PYTHON to a Python that has it)');
+  } else if (found.label !== PYTHON) {
+    warn(`Python ${found.ver} with pywinpty found at "${found.label}", not "${PYTHON}" (the bridge finds it on its own)`,
+      'optional: add it to PATH, or set RSH_PYTHON so every script uses the same one');
+  } else ok(`Python ${found.ver} with pywinpty (${found.label})`);
 }
 
 // --- cloudflared -----------------------------------------------------------
