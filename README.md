@@ -131,9 +131,13 @@ powershell -ExecutionPolicy Bypass -File scripts\install-autostart.ps1 -Uninstal
 ```
 
 `start-bridge.ps1` launches things detached (they survive its console), logs to
-`logs\`, and the bridge is supervised by `server/supervisor.js`
-(restarts `server/server.js` with 1s → 10s backoff). `start.bat` is a shortcut
-for "start" on Windows.
+`logs\`, and both the bridge and the tunnel connector are supervised by
+`server/supervisor.js`: it restarts `server/server.js` (1s → 10s backoff) and
+`cloudflared` (2s → 30s backoff) whenever either exits. That matters at logon,
+when the scheduled task fires before the network is up: `cloudflared` gives up
+at once without DNS, the supervisor retries until it connects, so the endpoint
+comes back by itself after a reboot or a network blip. `start.bat` is a
+shortcut for "start" on Windows.
 
 ## Everyday use
 
@@ -191,9 +195,10 @@ full-screen drawing mode (no native scrollback).
 
 | What happens | Interactive shell | One-shot `rsh <cmd>` |
 |---|---|---|
-| phone offline / signal lost | client retries with backoff and re-attaches on its own; output produced meanwhile is replayed | job keeps running; the client prints `job jN keeps running` and exits |
-| coming back | `rsh` re-attaches to the same shell, state + scrollback intact | `rsh --jobs` lists it, `rsh --job jN` prints its output and waits for the exit code |
+| phone offline / signal lost | client keeps retrying with backoff (400 ms → 5 s, up to 90 tries) and re-attaches on its own, even when several attempts in a row fail; output produced meanwhile is replayed | job keeps running; the client prints `job jN keeps running` and exits |
+| coming back | `rsh` re-attaches to the same shell, state + scrollback intact - even if the laptop still holds the dead socket of the lost link (it is probed, and taken over when it does not answer) | `rsh --jobs` lists it, `rsh --job jN` prints its output and waits for the exit code |
 | `Ctrl+]` / Termux killed | shell keeps running, re-attach whenever | job keeps running |
+| laptop reboots / network blips | supervisor restarts the bridge and the tunnel connector; shells are gone (they lived in that session) but the endpoint comes back by itself | job ends with the session |
 | idle timer | reaps only a shell that has been **completely silent** for `RSH_IDLE_MS` (15 min); a shell that is still printing is never reaped | finished jobs (output + exit code) stay for `RSH_RESULT_TTL_MS` (15 min) |
 | stopping it | `exit`, or `rsh --kill-session <name>` | `rsh --kill-job jN` |
 
@@ -202,7 +207,13 @@ full-screen drawing mode (no native scrollback).
 * The bridge keeps the last `RSH_HISTORY_BYTES` (512 KiB) of console output and
   replays it on re-attach (ConPTY itself only sends diffs).
 * `rsh -S <name>` gives several shells side by side; asking for a name that is
-  already attached gives you `<name>-2` instead of stealing it.
+  already attached gives you `<name>-2` instead of stealing it - unless that
+  connection stopped answering (its phone went offline without closing the
+  socket): then the shell is taken over after a 2 s liveness probe, so the
+  phone that came back gets *its* shell back, state and all.
+* Console output is flow-controlled, never dropped: if the phone's socket
+  backs up, the bridge stops reading the console (ConPTY holds the shell) and
+  resumes when the socket drains or when the shell is re-attached.
 * Jobs cap at 16 MB of output, then they are stopped.
 
 ## Configuration
@@ -229,7 +240,10 @@ Everything has a sane default; set these only if you need to.
 | `RSH_HISTORY_BYTES` | `524288` | console replay buffer |
 | `RSH_RESULT_TTL_MS` | `900000` | how long finished jobs are kept |
 | `RSH_SHELL` | `powershell.exe` | default interactive shell |
+| `RSH_TAKEOVER_PROBE_MS` | `2000` | how long the connection holding a shell has to answer when another one asks for the same name (no answer → the shell is taken over) |
+| `RSH_FLOW_PAUSE_BYTES` / `RSH_FLOW_RESUME_BYTES` | `2097152` / `524288` | queued-for-the-phone bytes at which the console is held back / let flow again |
 | `RSH_PYTHON` | auto-detected | interpreter for `pty_host.py` (needs `pywinpty`); when unset the bridge tries `python`, `python3`, `py -3`, then `C:\Python3*`, `%LOCALAPPDATA%\Programs\Python\Python3*`, Program Files |
+| `RSH_CLOUDFLARED` | auto-detected | `cloudflared.exe` for the supervised tunnel connector (else `PATH`, then `C:\Program Files (x86)\cloudflared`) |
 
 **Scripts**
 
@@ -261,7 +275,7 @@ Everything has a sane default; set these only if you need to.
 | Message | Meaning | Fix |
 |---|---|---|
 | `invalid security token` | stored token is not the laptop's | `rsh --login` with the token from `config\security_token.txt` |
-| `cannot reach wss://…` | no connection to Cloudflare, or the bridge is down | interactive shell retries by itself; on the laptop run `scripts\start-bridge.ps1` |
+| `cannot reach wss://…` | no connection to Cloudflare, or the bridge is down | interactive shell keeps retrying by itself; on the laptop run `scripts\start-bridge.ps1` (the supervisor brings a dead connector back, look for `[supervisor] tunnel …` in `logs\bridge.log`) |
 | `the laptop did not answer in time` | tunnel up, bridge not listening | same as above; log: `logs\bridge.log` |
 | `the console host could not start (…)` | the bridge could not launch its Python / pywinpty, or `pty_host.py` died at startup | run `npm run doctor` on the laptop; it names the interpreter it finds. Fix the Python install, or set `RSH_PYTHON` to a Python that has pywinpty |
 | `the laptop did not open a shell …` | the bridge accepted the request but no console ever started (and it said nothing) | look at `logs\bridge.log` on the laptop: the line right after `shell …: starting` says why (`pty_host … stderr`, `failed: …`) |
@@ -272,7 +286,7 @@ Everything has a sane default; set these only if you need to.
 | `this Node has no WebSocket` | Node older than 22 | `pkg install nodejs-lts` |
 | `rsh: command not found` | not installed | `bash ~/rsh/install.sh` |
 | bridge exits at once / no console | pywinpty missing | `py -m pip install pywinpty`, then `npm run doctor` |
-| tunnel not connecting | missing/expired tunnel token | re-run `scripts\start-bridge.ps1` with `CLOUDFLARE_API_TOKEN`, or paste the token in `config\tunnel-token.txt`; log: `logs\cloudflared.log` |
+| tunnel not connecting | missing/expired tunnel token, or started before the network was ready | re-run `scripts\start-bridge.ps1` with `CLOUDFLARE_API_TOKEN`, or paste the token in `config\tunnel-token.txt` (the supervisor retries the connector on its own); logs: `logs\cloudflared.log`, `logs\bridge.log` |
 
 `npm run doctor` on the laptop checks Node, `ws`, Python + pywinpty (it scans
 `RSH_PYTHON`, `python`, `py` and the usual install folders, so it also works
@@ -291,7 +305,7 @@ it picked: `console host python: …` in `logs\bridge.log`.
 | `client/README.md` | full phone manual |
 | `server/server.js` | WebSocket bridge: auth, persistent named shells, jobs, limits, logging |
 | `server/pty_host.py` | ConPTY host (pywinpty) — one interactive console per shell |
-| `server/supervisor.js` | restarts the bridge if it exits |
+| `server/supervisor.js` | restarts the bridge and the tunnel connector (`cloudflared`) if either exits |
 | `scripts/start-bridge.ps1` / `stop-bridge.ps1` | start / stop bridge + tunnel connector, detached |
 | `scripts/install-autostart.ps1` | scheduled task `start-rsh` at logon |
 | `scripts/doctor.js` | prerequisite + status check (`npm run doctor`) |
@@ -307,15 +321,16 @@ it picked: `console host python: …` in `logs\bridge.log`.
 ## Tests
 
 ```powershell
-npm test            # vt, protocol, sessions, jobs, reconnect, client, inline history, tunnel, e2e, leak check
+npm test            # vt, protocol, sessions, jobs, reconnect, flow control, client, inline history, tunnel, e2e, leak check
 npm run test:tty    # client inside a real pseudo console (Python + pywinpty)
 node test\secrets-test.mjs   # leak check: workspace, logs, public repo
 ```
 
-`npm test` covers the bridge locally (protocol/auth, persistent shells, jobs,
-reconnect through a cut proxy, client behaviour, the screen model, native
-scrollback into the terminal transcript) and then, if the tunnel is reachable,
-the live endpoint end-to-end. `npm run test:tty` runs the client in a real
+`npm test` covers the bridge locally (protocol/auth, persistent shells including
+taking a shell back from a phone that went silent, jobs, reconnect through a
+cut proxy including a multi-second outage where attempts fail, console flow
+control, client behaviour, the screen model, native scrollback into the terminal transcript)
+and then, if the tunnel is reachable, the live endpoint end-to-end. `npm run test:tty` runs the client in a real
 pseudo console: terminal handling (`test/tty-client-test.py`), the `Ctrl+Up`
 viewer (`test/tty-scroll-test.py`) and the soft keyboard — open, close,
 animated, typing and output while open — against a model of Termux's screen

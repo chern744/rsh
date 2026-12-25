@@ -375,12 +375,14 @@ class Bridge {
   }
 
   describeClose(code, reason) {
-    if (code === 4403) return new Error('invalid security token - compare with config/security_token.txt on the laptop');
-    if (code === 4401) return new Error('the bridge wanted the security token first');
-    if (code === 429) return new Error('too many wrong tokens - this device is locked out for 10 minutes');
-    if (code === 503) return new Error('the laptop is busy (too many sessions)');
-    if (code === 1006) return new Error(`cannot reach ${this.url} - is the tunnel up and is this phone online?`);
-    return new Error(`connection closed (${code}${reason ? ' ' + reason : ''})`);
+    // fatal: retrying will not help (wrong token, locked out, laptop full)
+    const make = (message, fatal = false) => Object.assign(new Error(message), { code, fatal });
+    if (code === 4403) return make('invalid security token - compare with config/security_token.txt on the laptop', true);
+    if (code === 4401) return make('the bridge wanted the security token first', true);
+    if (code === 429) return make('too many wrong tokens - this device is locked out for 10 minutes', true);
+    if (code === 503) return make('the laptop is busy (too many sessions)', true);
+    if (code === 1006) return make(`cannot reach ${this.url} - is the tunnel up and is this phone online?`);
+    return make(`connection closed (${code}${reason ? ' ' + reason : ''})`);
   }
 
   stopKeepalive() {
@@ -794,6 +796,47 @@ async function runInteractive(cfg, opts) {
     sendResize(termCols(), useAltScreen ? termRows() : consoleRows);
   };
 
+  const MAX_ATTEMPTS = 90;
+
+  /**
+   * Wait a little, then try to get back to the shell - and keep trying until
+   * the link is back. Called both when an established connection drops and
+   * when a reconnect attempt itself fails: a phone that is offline for a
+   * while makes several attempts fail in a row, and the client must not stop
+   * at the first one (that left it sitting there silently, doing nothing).
+   */
+  const retryLater = (message) => {
+    if (finished) return;
+    attempts += 1;
+    if (attempts > MAX_ATTEMPTS) {
+      restore();
+      process.stderr.write(`\r\nrsh: giving up after ${attempts} tries (${message})\r\n`);
+      process.exit(1);
+    }
+    const delay = Math.min(5000, 400 * (2 ** Math.min(attempts - 1, 4)));
+    if (attempts === 1) {
+      process.stderr.write(`\r\n\x1b[2m[rsh] ${message}\r\n[rsh] the shell keeps running - reconnecting…\x1b[0m\r\n`);
+    } else if (attempts % 5 === 0) {
+      process.stderr.write(`\r\n\x1b[2m[rsh] still trying to reach the laptop (attempt ${attempts})…\x1b[0m\r\n`);
+    }
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      if (finished) return;
+      connectOnce().catch((err) => {
+        if (finished) return;
+        if (err && err.fatal) {
+          // e.g. the token was rotated or the laptop is full: retrying is pointless
+          restore();
+          process.stderr.write(`rsh: ${err.message}\n`);
+          process.exit(1);
+        }
+        retryLater(err && err.message ? err.message : 'still no connection');
+      });
+    }, delay);
+    reconnectTimer.unref();
+  };
+
   const onDisconnected = (info) => {
     attached = false;
     if (finished) return;
@@ -807,29 +850,20 @@ async function runInteractive(cfg, opts) {
     if (!opts.reconnect) {
       restore();
       process.stderr.write(`rsh: ${message}\n`);
-      process.exit(everAttached ? 1 : 1);
-    }
-    // the shell keeps running on the laptop; just get back to it
-    attempts += 1;
-    if (attempts > 90) {
-      restore();
-      process.stderr.write(`\r\nrsh: giving up after ${attempts} tries (${message})\r\n`);
       process.exit(1);
     }
-    const delay = Math.min(5000, 400 * (2 ** Math.min(attempts - 1, 4)));
-    if (attempts === 1) {
-      process.stderr.write(`\r\n\x1b[2m[rsh] ${message}\r\n[rsh] the shell keeps running - reconnecting…\x1b[0m\r\n`);
-    } else if (attempts % 5 === 0) {
-      process.stderr.write(`\r\n\x1b[2m[rsh] still trying to reach the laptop (attempt ${attempts})…\x1b[0m\r\n`);
-    }
-    reconnectTimer = setTimeout(() => { connectOnce().catch(() => {}); }, delay);
-    reconnectTimer.unref();
+    // the shell keeps running on the laptop; just get back to it
+    retryLater(message);
   };
 
   const connectOnce = async () => {
     const b = new Bridge(opts.url, token);
+    // it is "the" connection from here on: a drop that happens while we are
+    // still waiting for 'ready' must reach onDisconnected like any other
+    bridge = b;
     b.on('notice', (msg) => process.stderr.write(`\r\nrsh: ${msg.message}\r\n`));
     b.on('data', (buf) => {
+      if (bridge !== b) return;
       if (vt) vt.feed(buf);
       if (scrolling) { newWhileScrolled = true; return; }   // the view is frozen while scrolled
       if (useAltScreen) process.stdout.write(buf);          // alt screen: console bytes go out as they are
@@ -850,12 +884,8 @@ async function runInteractive(cfg, opts) {
       process.exit(code);
     });
     b.on('close', (info) => { if (bridge === b) onDisconnected(info); });
-    let ready;
-    try {
-      ready = await b.connect();
-    } catch (err) {
-      throw err;
-    }
+    const ready = await b.connect();
+    if (bridge !== b) return;
     if (ready.protocol && ready.protocol < PROTOCOL) {
       process.stderr.write(`rsh: the laptop bridge is older (protocol ${ready.protocol}, client ${PROTOCOL}) - restart it on the laptop\n`);
     }
@@ -866,7 +896,6 @@ async function runInteractive(cfg, opts) {
       writeOut(ENTER_SCREEN);
       screenActive = true;
     }
-    bridge = b;
     b.sendJson({
       type: 'shell',
       session: currentSession,
@@ -885,7 +914,9 @@ async function runInteractive(cfg, opts) {
   }
 
   setTimeout(() => {
-    if (!attached && !finished && !reconnectTimer) {
+    // only the very first attach is watched here; a reconnect in progress has
+    // already said what it is doing and keeps retrying on its own
+    if (!attached && !finished && !reconnectTimer && attempts === 0) {
       process.stderr.write('rsh: the laptop did not open a shell - check logs\\bridge.log on the laptop (or run: npm run doctor)\n');
       quit(1);
     }

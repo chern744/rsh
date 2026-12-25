@@ -11,7 +11,9 @@
  *   2. the client notices, reconnects on its own and re-attaches to the shell
  *   3. shell state (variables) is still there after the re-attach
  *   4. the scrollback is restored
- *   5. the session ends cleanly afterwards
+ *   5. a link that stays down for several seconds (so reconnect attempts fail)
+ *      does not stop the client: it keeps trying and re-attaches when it is back
+ *   6. the session ends cleanly afterwards
  */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -47,6 +49,13 @@ const proxy = net.createServer((client) => {
   client.on('close', close); upstream.on('close', close);
 });
 const dropAll = () => { for (const s of [...live]) s.destroy(); live.clear(); };
+/** The link is gone for `ms`: live sockets die and new ones are refused. */
+const outage = async (ms) => {
+  dropAll();
+  await new Promise((r) => proxy.close(() => r()));
+  await sleep(ms);
+  await new Promise((r) => proxy.listen(PROXY_PORT, '127.0.0.1', r));
+};
 
 const bridge = spawn(process.execPath, [path.join(root, 'server', 'server.js')], {
   env: { ...process.env, RSH_PORT: String(BRIDGE_PORT), RSH_TOKEN: TOKEN },
@@ -82,10 +91,10 @@ const clean = (s) => s
   .replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, '')
   .replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '');
 
-async function waitFor(needle, ms, where = 'out') {
+async function waitFor(needle, ms, where = 'out', since = 0) {
   const deadline = Date.now() + ms;
   while (Date.now() < deadline) {
-    const text = clean(where === 'out' ? out : err);
+    const text = clean((where === 'out' ? out : err).slice(since));
     if (text.includes(needle)) return true;
     await sleep(120);
   }
@@ -111,6 +120,16 @@ try {
 
   child.stdin.write('Write-Output "after=$marker"\r');
   check('shell state survived the interruption', await waitFor('after=keep-me-42', 20000), JSON.stringify(clean(out).slice(-240)));
+
+  // a real outage: the link is gone long enough for reconnect attempts to fail
+  const errMark = err.length;
+  console.log('  -- link down for 4 s (reconnect attempts fail) --');
+  await outage(4000);
+  check('client kept trying on its own after failed attempts',
+    await waitFor('re-attached to shell', 30000, 'err', errMark), JSON.stringify(clean(err.slice(errMark)).slice(-300)));
+  child.stdin.write('Write-Output "after-outage=$marker"\r');
+  check('shell state survived the outage',
+    await waitFor('after-outage=keep-me-42', 20000), JSON.stringify(clean(out).slice(-240)));
 
   child.stdin.write('exit\r');
   const code = await Promise.race([exitPromise, sleep(20000).then(() => 'timeout')]);

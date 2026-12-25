@@ -73,6 +73,16 @@ const MAX_EXEC_OUTPUT = 16 * 1024 * 1024;
 const HISTORY_MAX = Number(process.env.RSH_HISTORY_BYTES || 512 * 1024);
 const RESULT_TTL_MS = Number(process.env.RSH_RESULT_TTL_MS || 15 * 60_000);
 const HEARTBEAT_MS = 25_000;
+// How long a connection that already holds a shell gets to prove it is still
+// there when another connection asks for the same name. A live phone answers
+// a websocket ping in a round trip; a socket left behind by a dead link does
+// not answer at all, so the shell goes back to whoever came back for it.
+const TAKEOVER_PROBE_MS = Number(process.env.RSH_TAKEOVER_PROBE_MS || 2000);
+// Console output flow control: when the phone's socket backs up past this many
+// queued bytes, stop reading the console until it has drained below the
+// resume mark (nothing is lost - ConPTY simply blocks the shell meanwhile).
+const FLOW_PAUSE_BYTES = Number(process.env.RSH_FLOW_PAUSE_BYTES || 2 * 1024 * 1024);
+const FLOW_RESUME_BYTES = Number(process.env.RSH_FLOW_RESUME_BYTES || 512 * 1024);
 const DEFAULT_SHELL = process.env.RSH_SHELL || 'powershell.exe';
 // The console host (pty_host.py) needs a Python with pywinpty. The service's
 // own environment may not have a usable `python` on PATH (a machine where the
@@ -244,6 +254,7 @@ function killTree(child) {
 class SocketSink {
   constructor(ws) {
     this.ws = ws;
+    this.conn = null;         // the connection record this sink belongs to
   }
 
   json(obj) {
@@ -251,12 +262,10 @@ class SocketSink {
     try { this.ws.send(JSON.stringify(obj)); } catch (err) { log('send failed:', err.message); }
   }
 
-  binary(buf, sourceSocket) {
+  /** `onDrain` (optional) is called once the bytes have left for the phone. */
+  binary(buf, onDrain) {
     if (this.ws.readyState !== this.ws.OPEN) return;
-    this.ws.send(buf, { binary: true }, () => {
-      if (sourceSocket && this.ws.bufferedAmount < 512 * 1024) sourceSocket.resume();
-    });
-    if (sourceSocket && this.ws.bufferedAmount > 2 * 1024 * 1024) sourceSocket.pause();
+    this.ws.send(buf, { binary: true }, () => { if (onDrain) onDrain(); });
   }
 }
 
@@ -288,6 +297,7 @@ class Shell {
     this.torn = false;
     this.announcedExit = false;
     this.lastActivity = Date.now();   // console output or keystrokes
+    this.consolePaused = false;       // loopback socket paused while the phone lags behind
     // console output so far, so a re-attaching phone gets its screen back
     this.history = [];
     this.historyBytes = 0;
@@ -414,7 +424,16 @@ class Shell {
         if (kind === 0) {
           // console output: recorded for re-attach, and sent to the attached phone
           this.remember(payload);
-          if (this.attached) this.sink.binary(payload, sock);
+          if (this.attached) {
+            // flow control: if the phone's socket backs up, stop reading the
+            // console (ConPTY blocks the shell, nothing is lost) and start
+            // again once the socket has drained - see resumeConsole()
+            const sink = this.sink;
+            sink.binary(payload, () => {
+              if (this.sink === sink && this.consolePaused && sink.ws.bufferedAmount < FLOW_RESUME_BYTES) this.resumeConsole();
+            });
+            if (sink.ws.bufferedAmount > FLOW_PAUSE_BYTES) this.pauseConsole();
+          }
         } else if (kind === 1) {
           let msg = null;
           try { msg = JSON.parse(payload.toString('utf8')); } catch { /* ignore */ }
@@ -436,9 +455,32 @@ class Shell {
     sock.on('error', (err) => log(`shell ${this.name}: console socket error ${err.message}`));
   }
 
+  /** Stop reading the console while the phone cannot keep up. */
+  pauseConsole() {
+    if (this.consolePaused || !this.sock || this.sock.destroyed) return;
+    this.consolePaused = true;
+    this.sock.pause();
+    log(`shell ${this.name}: phone is behind, holding the console back until it catches up`);
+  }
+
+  /** Start reading the console again. Safe to call at any time. */
+  resumeConsole() {
+    if (!this.consolePaused) return;
+    this.consolePaused = false;
+    if (this.sock && !this.sock.destroyed) this.sock.resume();
+    log(`shell ${this.name}: console flowing again`);
+  }
+
   attach(sink, cols, rows, reattach) {
+    // the claim moves with the newest connection: whoever was attached before
+    // (a socket left behind by a dead link, or the same phone re-attaching)
+    // loses its hold on this shell, so its close handler cannot detach us
+    if (this.sink && this.sink !== sink && this.sink.conn && this.sink.conn.myShell === this) {
+      this.sink.conn.myShell = null;
+    }
     this.detach(true);
     this.sink = sink;
+    if (sink.conn) sink.conn.myShell = this;
     this.lastAttachedAt = Date.now();
     if (this.idleTimer) { clearTimeout(this.idleTimer); this.idleTimer = null; }
     this.cols = clampInt(cols, 20, 500, this.cols);
@@ -465,6 +507,10 @@ class Shell {
     } else if (!silent) {
       this.armIdle();
     }
+    // nobody is waiting for the bytes any more: never leave the console
+    // socket paused while detached, or the shell would look dead when the
+    // phone comes back (and its output would not even be recorded)
+    this.resumeConsole();
   }
 
   armIdle(delay) {
@@ -639,6 +685,7 @@ class Job {
   watch(sink, reattach) {
     this.unwatch();
     this.sink = sink;
+    if (sink.conn) sink.conn.myJob = this;
     sink.json({ type: 'started', session: 'exec', job: this.id, cwd: this.cwd, reattached: Boolean(reattach), cmd: this.cmd });
     for (const chunk of this.chunks) sink.binary(chunk, null);
     if (this.truncated) sink.json({ type: 'error', message: `job ${this.id}: output was truncated` });
@@ -646,6 +693,7 @@ class Job {
       // already finished: hand over the result straight away
       const sink2 = this.sink;
       this.sink = null;
+      if (sink2.conn && sink2.conn.myJob === this) sink2.conn.myJob = null;
       sink2.json({ type: 'exit', code: typeof this.code === 'number' ? this.code : 0, job: this.id });
     }
   }
@@ -655,6 +703,7 @@ class Job {
     if (!this.sink) return;
     const previous = this.sink;
     this.sink = null;
+    if (previous.conn && previous.conn.myJob === this) previous.conn.myJob = null;
     previous.json({ type: 'detached', job: this.id, state: this.done ? 'done' : 'running' });
   }
 
@@ -667,6 +716,7 @@ class Job {
     if (this.sink) {
       const sink = this.sink;
       this.sink = null;
+      if (sink.conn && sink.conn.myJob === this) sink.conn.myJob = null;
       sink.json({ type: 'exit', code: this.code, job: this.id });
     } else {
       log(`job ${this.id}: finished (code ${this.code}) while nobody was watching: ${this.cmd.slice(0, 80)}`);
@@ -738,16 +788,47 @@ httpServer.on('upgrade', (req, socket, head) => {
   wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
 });
 
+/**
+ * Ask a connection whether it is still there: send a websocket ping and wait
+ * for the pong (or any message) for a moment. A phone that is online answers
+ * in one round trip; a socket left behind by a dead mobile link answers nothing.
+ */
+function probeAlive(conn, timeoutMs = TAKEOVER_PROBE_MS) {
+  return new Promise((resolve) => {
+    if (conn.ws.readyState !== conn.ws.OPEN) { resolve(false); return; }
+    let done = false;
+    const finish = (alive) => {
+      if (done) return;
+      done = true;
+      if (conn.probe === entry) conn.probe = null;
+      clearTimeout(timer);
+      resolve(alive);
+    };
+    const entry = { touch: () => finish(true) };
+    conn.probe = entry;
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    try { conn.ws.ping(); } catch { finish(false); }
+  });
+}
+
 wss.on('connection', (ws, req) => {
   const ip = clientIp(req);
   const sink = new SocketSink(ws);
+  // What this connection holds right now. It lives on the connection record
+  // (not in a local of this handler) because a shell can change hands: when
+  // the phone reconnects, the shell's claim moves to the new connection and
+  // this record is cleared - so the old socket's close handler can no longer
+  // detach the shell from the phone that is actually using it.
+  const conn = { ws, ip, sink, myShell: null, myJob: null, probe: null };
+  sink.conn = conn;
   let authed = false;
-  let myShell = null;       // shell this socket is attached to
-  let myJob = null;         // background job this socket is watching (or null)
 
   // any traffic (protocol pong or a normal message) counts as "still here"
   ws.isAlive = true;
-  ws.on('pong', () => { ws.isAlive = true; });
+  ws.on('pong', () => {
+    ws.isAlive = true;
+    if (conn.probe) conn.probe.touch();
+  });
 
   const authTimer = setTimeout(() => {
     if (!authed) {
@@ -760,8 +841,13 @@ wss.on('connection', (ws, req) => {
     try { ws.close(code, reason); } catch { /* ignore */ }
   };
 
+  // messages are handled one at a time, in order (the 'shell' case may wait a
+  // moment for another connection to answer a liveness probe)
+  let queue = Promise.resolve();
+
   ws.on('message', (data, isBinary) => {
     ws.isAlive = true;
+    if (conn.probe) conn.probe.touch();
     if (!authed) {
       if (isBinary) return close(4401, 'auth required');
       let msg = null;
@@ -788,12 +874,16 @@ wss.on('connection', (ws, req) => {
       });
       return;
     }
-
     if (isBinary) {
-      if (myShell) myShell.writeInput(data);
+      queue = queue.then(() => { if (conn.myShell) conn.myShell.writeInput(data); });
       return;
     }
+    queue = queue.then(() => handleMessage(data)).catch((err) => {
+      log(`message from ${ip} failed:`, err && err.stack ? err.stack : String(err));
+    });
+  });
 
+  async function handleMessage(data) {
     let msg = null;
     try { msg = JSON.parse(data.toString('utf8')); } catch { return; }
 
@@ -802,13 +892,30 @@ wss.on('connection', (ws, req) => {
         sink.json({ type: 'pong' });
         break;
       case 'shell': {
-        if (myShell) { myShell.detach(); myShell = null; }
-        if (myJob) { myJob.unwatch(); myJob = null; }
+        if (conn.myShell) { conn.myShell.detach(); conn.myShell = null; }
+        if (conn.myJob) { conn.myJob.unwatch(); conn.myJob = null; }
         const requested = cleanSessionName(msg.session);
         let shell = shells.get(requested);
-        if (shell && shell.attached) shell = null;      // busy: fall through to a sibling
+        if (shell && shell.attached) {
+          // The name is held by another connection. If that one still answers
+          // (a second phone / Termux really is using it), leave it alone and
+          // spill into a sibling. If it is a leftover from a link that died
+          // without closing the socket ("phone offline"), take it over: the
+          // phone that just came back gets *its* shell, state and all.
+          const holder = shell.sink && shell.sink.conn ? shell.sink.conn : null;
+          const alive = holder && holder !== conn ? await probeAlive(holder) : false;
+          if (alive) {
+            shell = null;                                // busy: fall through to a sibling
+          } else {
+            log(`shell ${shell.name}: taking over from an unresponsive connection from ${holder ? holder.ip : 'unknown'}`);
+            if (holder) {
+              holder.myShell = null;
+              try { holder.ws.terminate(); } catch { /* ignore */ }
+            }
+          }
+        }
         if (shell) {
-          myShell = shell;
+          conn.myShell = shell;
           shell.attach(sink, msg.cols, msg.rows, true);
           log(`shell ${shell.name}: re-attached from ${ip}`);
           break;
@@ -822,13 +929,13 @@ wss.on('connection', (ws, req) => {
         const fresh = new Shell(name, typeof msg.shell === 'string' && msg.shell.trim() ? msg.shell.trim() : DEFAULT_SHELL);
         shells.set(name, fresh);
         fresh.pending = sink;
-        myShell = fresh;
+        conn.myShell = fresh;
         log(`shell ${name}: starting (${fresh.shellExe}) from ${ip}`);
         fresh.start(msg.cols, msg.rows, msg.cwd)
           .then((ok) => {
-            if (!ok) { if (myShell === fresh) myShell = null; return; }   // fail() already told the client why
+            if (!ok) { if (conn.myShell === fresh) conn.myShell = null; return; }   // fail() already told the client why
             log(`shell ${name}: started (pid ${fresh.child.pid})`);
-            if (myShell === fresh && !fresh.torn) {
+            if (conn.myShell === fresh && !fresh.torn) {
               // attach() repaints the console, which also delivers the banner
               fresh.attach(sink, msg.cols, msg.rows, false);
             }
@@ -840,9 +947,9 @@ wss.on('connection', (ws, req) => {
         break;
       }
       case 'exec': {
-        if (myJob) { myJob.unwatch(); myJob = null; }
-        if (myShell) { myShell.detach(); myShell = null; }
-        myJob = startExec(sink, msg, ip);
+        if (conn.myJob) { conn.myJob.unwatch(); conn.myJob = null; }
+        if (conn.myShell) { conn.myShell.detach(); conn.myShell = null; }
+        conn.myJob = startExec(sink, msg, ip);
         break;
       }
       case 'watch': {
@@ -853,9 +960,9 @@ wss.on('connection', (ws, req) => {
           sink.json({ type: 'exit', code: 2 });
           break;
         }
-        if (myJob && myJob !== job) myJob.unwatch();
-        if (myShell) { myShell.detach(); myShell = null; }
-        myJob = job;
+        if (conn.myJob && conn.myJob !== job) conn.myJob.unwatch();
+        if (conn.myShell) { conn.myShell.detach(); conn.myShell = null; }
+        conn.myJob = job;
         log(`job ${job.id}: watched again from ${ip}`);
         job.watch(sink, true);
         break;
@@ -867,7 +974,7 @@ wss.on('connection', (ws, req) => {
         const job = jobs.get(String(msg.job || ''));
         if (job) {
           log(`job ${job.id}: killed from ${ip}`);
-          if (myJob === job) myJob = null;
+          if (conn.myJob === job) conn.myJob = null;
           job.kill();
         }
         sink.json({ type: 'jobs', jobs: [...jobs.values()].map((j) => j.info()) });
@@ -881,7 +988,9 @@ wss.on('connection', (ws, req) => {
         const target = shells.get(name);
         if (target) {
           log(`shell ${name}: killed from ${ip}`);
-          if (myShell === target) myShell = null;
+          const owner = target.sink && target.sink.conn ? target.sink.conn : null;
+          if (owner && owner.myShell === target) owner.myShell = null;
+          if (conn.myShell === target) conn.myShell = null;
           const wasAttached = target.attached ? target.sink : null;
           target.sink = null;
           target.kill();
@@ -891,42 +1000,47 @@ wss.on('connection', (ws, req) => {
         break;
       }
       case 'input':
-        if (myShell) myShell.writeInput(msg.data || '');
+        if (conn.myShell) conn.myShell.writeInput(msg.data || '');
         break;
       case 'resize':
-        if (myShell) myShell.resize(msg.cols, msg.rows);
+        if (conn.myShell) conn.myShell.resize(msg.cols, msg.rows);
         break;
       case 'signal':
-        if (myShell) myShell.sendControl({ t: 'signal', name: msg.name || 'intr' });
+        if (conn.myShell) conn.myShell.sendControl({ t: 'signal', name: msg.name || 'intr' });
         break;
       case 'kill':
-        if (myShell) {
-          log(`shell ${myShell.name}: close requested from ${ip}`);
-          myShell.sink = null;
-          myShell.kill();
-          myShell = null;
+        if (conn.myShell) {
+          const shell = conn.myShell;
+          conn.myShell = null;
+          log(`shell ${shell.name}: close requested from ${ip}`);
+          shell.sink = null;
+          shell.kill();
         }
         break;
       default:
         sink.json({ type: 'error', message: `unknown message type: ${msg.type}` });
     }
-  });
+  }
 
   ws.on('close', () => {
     clearTimeout(authTimer);
-    if (myJob) {
+    if (conn.myJob) {
+      const job = conn.myJob;
+      conn.myJob = null;
       // the job keeps running; only the watch is dropped
-      log(`job ${myJob.id}: client ${ip} disconnected (job keeps running, ${myJob.done ? 'done' : 'still going'})`);
-      myJob.sink = null;
-      myJob = null;
+      log(`job ${job.id}: client ${ip} disconnected (job keeps running, ${job.done ? 'done' : 'still going'})`);
+      if (job.sink === sink) job.sink = null;
     }
-    if (myShell) {
-      if (!myShell.torn) {
+    if (conn.myShell) {
+      const shell = conn.myShell;
+      conn.myShell = null;
+      // only the connection that still holds the shell may detach it: when the
+      // phone re-attached elsewhere, the claim already moved on
+      if (!shell.torn && shell.sink === sink) {
         // the console keeps running; a later `rsh` picks it up again
-        log(`shell ${myShell.name}: client ${ip} disconnected (shell stays alive)`);
-        myShell.detach();
+        log(`shell ${shell.name}: client ${ip} disconnected (shell stays alive)`);
+        shell.detach();
       }
-      myShell = null;
     }
   });
   ws.on('error', (err) => log(`socket error from ${ip}:`, err.message));

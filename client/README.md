@@ -114,9 +114,14 @@ Nothing on the laptop stops because the phone lost the network:
 
 * **interactive shell** — `rsh` notices the drop (`[rsh] … reconnecting…`),
   retries with a short backoff and re-attaches to the same shell by itself.
-  Output produced while you were away is replayed, so the build that was
-  running is on screen when the link is back. Nothing to re-type.
-  `--no-reconnect` turns this off.
+  It keeps trying for as long as it takes (400 ms → 5 s between attempts, up
+  to 90 tries), so a tunnel that is down for a minute or a phone that is out
+  of coverage for a while is not the end; every fifth attempt it prints
+  `still trying to reach the laptop`. Output produced while you were away is
+  replayed, so the build that was running is on screen when the link is back.
+  Nothing to re-type. If the laptop still holds the dead socket from the old
+  link, the shell is taken over (the old socket is probed and dropped), so you
+  get *your* shell back, not a fresh one. `--no-reconnect` turns this off.
 * **one-shot command** — `rsh npm run build` is a background job on the laptop
   (id `j3`, say). If the link dies, the client tells you
   `job j3 keeps running on the laptop` and exits; the process carries on and

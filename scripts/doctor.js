@@ -96,10 +96,49 @@ function pythonCandidates() {
 }
 
 // --- cloudflared -----------------------------------------------------------
-const cf = spawnSync(process.platform === 'win32' ? 'where' : 'which', ['cloudflared'], { encoding: 'utf8' });
-if (cf.status === 0) ok('cloudflared on PATH');
+// Same candidates the supervisor uses: RSH_CLOUDFLARED, PATH, the usual spots.
+function findCloudflared() {
+  const candidates = [];
+  if (process.env.RSH_CLOUDFLARED) candidates.push(process.env.RSH_CLOUDFLARED);
+  const exts = process.platform === 'win32' ? ['.exe'] : [''];
+  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+    if (!dir) continue;
+    for (const ext of exts) candidates.push(path.join(dir.replace(/"/g, ''), `cloudflared${ext}`));
+  }
+  if (process.platform === 'win32') {
+    candidates.push('C:\\Program Files (x86)\\cloudflared\\cloudflared.exe');
+    candidates.push('C:\\Program Files\\cloudflared\\cloudflared.exe');
+    if (process.env.LOCALAPPDATA) candidates.push(path.join(process.env.LOCALAPPDATA, 'cloudflared', 'cloudflared.exe'));
+  }
+  for (const c of candidates) {
+    try { if (fs.existsSync(c)) return c; } catch { /* next */ }
+  }
+  return null;
+}
+const cloudflaredExe = findCloudflared();
+if (cloudflaredExe) ok(`cloudflared (${cloudflaredExe})`);
 else warn('cloudflared not found (only needed to reach the bridge from outside your network)',
   'install it from https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/ - or use -NoTunnel / RSH_HOST=0.0.0.0 on your LAN');
+
+// --- tunnel connector ------------------------------------------------------
+// The supervisor starts and restarts cloudflared itself; check it is running
+// when a tunnel token is present (it retries on its own if the network was not
+// ready yet, so a missing process right after logon is not a failure).
+const TUNNEL_PID_FILE = path.join(ROOT, 'run', 'cloudflared.pid');
+function tunnelConnectorPid() {
+  try {
+    const pid = Number(fs.readFileSync(TUNNEL_PID_FILE, 'utf8').trim());
+    if (!Number.isFinite(pid) || pid <= 0) return 0;
+    process.kill(pid, 0);                       // throws if it is not there
+    return pid;
+  } catch { return 0; }
+}
+const tunnelPid = tunnelConnectorPid();
+if (tunnelPid) ok(`tunnel connector running (cloudflared pid ${tunnelPid})`);
+else if (nonEmpty(TUNNEL_TOKEN_FILE)) {
+  warn('tunnel connector (cloudflared) is not running',
+    'the supervisor starts it and retries while the network is not ready; if it stays down: powershell -ExecutionPolicy Bypass -File scripts\\start-bridge.ps1 -NoTunnel  (LAN only) - logs\\bridge.log says why');
+}
 
 // --- tokens ----------------------------------------------------------------
 if (nonEmpty(TOKEN_FILE)) ok(`security token  ${path.relative(ROOT, TOKEN_FILE)}`);

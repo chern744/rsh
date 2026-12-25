@@ -6,6 +6,7 @@
 param([switch]$KeepTunnel)
 
 $root = Split-Path -Parent $PSScriptRoot
+$lowerRoot = $root.ToLowerInvariant()
 
 function Stop-Tracked([string]$file, [string]$label) {
   if (-not (Test-Path $file)) { Write-Host "$label : not tracked"; return }
@@ -20,7 +21,10 @@ function Stop-Tracked([string]$file, [string]$label) {
   Remove-Item $file -ErrorAction SilentlyContinue
 }
 
+# The supervisor runs server.js and (unless started with -NoTunnel) the
+# cloudflared connector; /T takes the whole tree down with it.
 Stop-Tracked (Join-Path $root 'run\supervisor.pid') 'bridge'
+
 # also catch a server.js started by hand from this folder (no supervisor pid)
 $serverPath = (Join-Path $root 'server\server.js').ToLowerInvariant()
 Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
@@ -28,5 +32,11 @@ Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
   ForEach-Object { & taskkill /PID $_.ProcessId /T /F | Out-Null; Write-Host "bridge : stopped stray server.js (pid $($_.ProcessId))" }
 
 if (-not $KeepTunnel) {
-  Stop-Tracked (Join-Path $root 'run\cloudflared.pid') 'cloudflared'
+  # a connector started by an older version from this folder, or one that
+  # outlived its supervisor: both run with this folder's tunnel token file
+  $tokenPath = (Join-Path $root 'config\tunnel-token.txt').ToLowerInvariant()
+  Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" |
+    Where-Object { $_.CommandLine -and ($_.CommandLine.ToLowerInvariant().Contains($tokenPath) -or $_.CommandLine.ToLowerInvariant().Contains($lowerRoot)) } |
+    ForEach-Object { & taskkill /PID $_.ProcessId /T /F | Out-Null; Write-Host "cloudflared : stopped stray connector (pid $($_.ProcessId))" }
+  Remove-Item (Join-Path $root 'run\cloudflared.pid') -ErrorAction SilentlyContinue
 }

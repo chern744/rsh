@@ -5,8 +5,8 @@
  *
  *   node test/session-test.mjs [ws://127.0.0.1:8690]
  *
- * Sections 1-5 run against a bridge that is already up; section 6 starts its
- * own bridge on a spare port with a short idle timeout to check reaping.
+ * Sections 1-6 run against a bridge that is already up; sections 7-8 start
+ * their own bridges on spare ports (idle reaping, console host failure).
  */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -178,7 +178,45 @@ try {
   const list2 = await (async () => { const x = await listShells(d); return x; })();
   check('both shells listed', list2.filter((s) => s.name.startsWith(NAME)).length === 2, JSON.stringify(list2.map((s) => s.name)));
 
-  console.log('5. sessions can be listed and killed');
+  console.log('5. a phone that fell silent without closing its socket is taken over');
+  {
+    const STALE = `stale-${Date.now().toString(36).slice(-5)}`;
+    const s1 = await dial();
+    await s1.wait((e) => e.type === 'ready', 15000);
+    s1.send({ type: 'shell', session: STALE, cols: 100, rows: 30 });
+    const st1 = await s1.wait((e) => e.type === 'started', 25000);
+    check('shell started for the first phone', st1.session === STALE && st1.reattached === false, JSON.stringify(st1));
+    check('prompt arrived', await s1.expect('PS '), JSON.stringify(s1.text().slice(-120)));
+    s1.type('$staleKeep = "taken-over-ok"\r');
+    check('state set before the link died', await s1.expect('taken-over-ok'), JSON.stringify(s1.text().slice(-160)));
+    // losing mobile signal: the socket stays open on both ends, nothing gets through
+    s1.ws._socket.pause();
+    await sleep(300);
+
+    const s2 = await dial();
+    await s2.wait((e) => e.type === 'ready', 15000);
+    s2.send({ type: 'shell', session: STALE, cols: 100, rows: 30 });
+    const st2 = await s2.wait((e) => e.type === 'started', 25000);
+    check('the phone that came back gets the same shell, not a sibling',
+      st2.session === STALE && st2.reattached === true, JSON.stringify(st2));
+    s2.type('Write-Output "state=$staleKeep"\r');
+    check('shell state survived the takeover', await s2.expect('state=taken-over-ok'), JSON.stringify(s2.text().slice(-200)));
+
+    s1.close();
+    try { s1.ws.terminate(); } catch { /* ignore */ }
+    await sleep(500);
+    s2.type('Write-Output "still-attached-123"\r');
+    check('the old socket going away does not detach the new phone', await s2.expect('still-attached-123'), JSON.stringify(s2.text().slice(-200)));
+    const staleList = await listShells(s2);
+    check('still exactly one shell with that name',
+      staleList.filter((s) => s.name === STALE).length === 1 && Boolean((staleList.find((s) => s.name === STALE) || {}).attached),
+      JSON.stringify(staleList.map((s) => [s.name, s.attached])));
+    s2.send({ type: 'kill-session', session: STALE });
+    await s2.wait((e) => e.type === 'sessions', 15000);
+    s2.close();
+  }
+
+  console.log('6. sessions can be listed and killed');
   d.clear();
   d.send({ type: 'kill-session', session: `${NAME}-2` });
   await d.wait((e) => e.type === 'sessions', 15000);
@@ -192,7 +230,7 @@ try {
   d.close();
   c.close();
 
-  console.log('6. a detached shell is reaped after the idle timeout');
+  console.log('7. a detached shell is reaped after the idle timeout');
   const PORT = 8698;
   const bridge = spawn(process.execPath, [path.join(root, 'server', 'server.js')], {
     env: { ...process.env, RSH_PORT: String(PORT), RSH_TOKEN: TOKEN, RSH_IDLE_MS: '2500' },
@@ -226,7 +264,7 @@ try {
   bridge.kill();
   await sleep(300);
 
-  console.log('7. a console that cannot start says why (no silent 30 s hang)');
+  console.log('8. a console that cannot start says why (no silent 30 s hang)');
   const PORT3 = 8697;
   const bad = spawn(process.execPath, [path.join(root, 'server', 'server.js')], {
     env: { ...process.env, RSH_PORT: String(PORT3), RSH_TOKEN: TOKEN, RSH_PYTHON: path.join(root, 'no-such-python.exe') },
