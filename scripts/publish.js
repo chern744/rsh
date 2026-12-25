@@ -7,6 +7,7 @@
  *
  *   node scripts/publish.js             # publish everything (npm run publish)
  *   node scripts/publish.js --dry-run   # show the plan only
+ *   node scripts/publish.js -m "text"   # commit with your own message (default: generic publish message)
  *
  * Environment: GITHUB_ACCESS_TOKEN (required), RSH_GITHUB_OWNER (chern744),
  * RSH_GITHUB_REPO (rsh).
@@ -24,6 +25,17 @@ const REPO = process.env.RSH_GITHUB_REPO || 'rsh';
 const BRANCH = 'main';
 const ROOT = path.resolve(__dirname, '..');
 const DRY = process.argv.includes('--dry-run');
+const DEFAULT_MESSAGE = 'publish full project: laptop bridge (server/), Termux client (client/), scripts, tests and docs';
+/** Value of an option: -m text | --message text | --message=text */
+function argValue(names) {
+  for (let i = 2; i < process.argv.length; i += 1) {
+    const a = process.argv[i];
+    if (names.includes(a)) return process.argv[i + 1] || '';
+    for (const n of names) if (a.startsWith(`${n}=`)) return a.slice(n.length + 1);
+  }
+  return '';
+}
+const COMMIT_MESSAGE = argValue(['-m', '--message']) || DEFAULT_MESSAGE;
 
 const DESCRIPTION = "rsh - your laptop's PowerShell in Termux: token-protected Windows ConPTY bridge (server/) + Android client (client/) over Cloudflare Tunnel or LAN";
 const TOPICS = ['termux', 'remote-shell', 'powershell', 'conpty', 'windows', 'cloudflare-tunnel', 'websocket', 'android', 'terminal'];
@@ -85,7 +97,7 @@ try {
   }
 
   // copy the workspace in, excluding the local .git and everything gitignored
-  const SKIP = new Set(['.git', 'node_modules', 'config', 'logs', 'run', 'tmp']);
+  const SKIP = new Set(['.git', 'node_modules', 'config', 'logs', 'run', 'tmp', '__pycache__']);
   function copy(src, dst) {
     for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
       if (SKIP.has(entry.name)) continue;
@@ -107,7 +119,7 @@ try {
   } else {
     sh('git add -A');
     for (const file of EXECUTABLE) if (fs.existsSync(path.join(tmp, file))) sh(`git update-index --chmod=+x ${JSON.stringify(file)}`);
-    const msg = 'publish full project: laptop bridge (server/), Termux client (client/), scripts, tests and docs';
+    const msg = COMMIT_MESSAGE;
     sh(`git -c user.name=chern744 -c user.email=chern744@users.noreply.github.com commit -m ${JSON.stringify(msg)}`);
     // push; if the remote branch diverged, merge instead of failing
     try { sh(`git push ${url} ${BRANCH}`); }
